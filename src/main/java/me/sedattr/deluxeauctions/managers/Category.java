@@ -55,7 +55,8 @@ public class Category {
             DeluxeAuctions.getInstance().dataHandler.debug(material + " %level_color%is wrong material in main menu!");
         else {
             this.glass.setType(mat);
-            this.glass.setDurability((short) glassSection.getInt("data"));
+            if (DeluxeAuctions.getInstance().version < 13) // data values only exist before the 1.13 flattening
+                this.glass.setDurability((short) glassSection.getInt("data"));
         }
     }
 

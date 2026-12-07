@@ -9,6 +9,7 @@ import java.util.*;
 public class EnchantCache {
     private static HashMap<String, String> enchants;
 
+    @SuppressWarnings("deprecation") // Registry.ENCHANTMENT is still the only registry that exists on 1.13 - 1.21.x
     public static void loadEnchants() {
         enchants = new HashMap<>();
 
@@ -88,6 +89,7 @@ public class EnchantCache {
         }
     }
 
+    @SuppressWarnings({"deprecation", "removal"}) // Enchantment#getName is only used on servers before 1.13
     public static boolean isEnchantmentAdded(Map<Enchantment, Integer> enchantments, String search) {
         if (enchantments == null || enchantments.isEmpty())
             return false;

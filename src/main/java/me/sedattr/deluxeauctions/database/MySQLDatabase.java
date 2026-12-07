@@ -25,9 +25,27 @@ public class MySQLDatabase implements DatabaseManager {
     private String link;
     private String url;
 
+    // Guards connection rebuilds so two async tasks can't race to swap the shared handle.
+    private final Object connectionLock = new Object();
+    // Last time the live connection was confirmed valid; throttles the isValid() ping.
+    private volatile long lastValidated;
+    // Re-validate an idle connection at most this often instead of pinging on every query.
+    private static final long VALIDATE_INTERVAL_MS = 30_000L;
+
     private String auctions;
     private String items;
     private String stats;
+    private boolean failed = false;
+
+    // Read by name: the column is appended by a migration, so its position depends on the
+    // table's history. Rows written before it existed (or by an older build) read as 0.
+    private static long readDuration(ResultSet set) {
+        try {
+            return set.getLong("duration");
+        } catch (SQLException ignored) {
+            return 0L;
+        }
+    }
 
     private void load(ResultSet set) throws SQLException {
         long endTime = set.getLong(7);
@@ -52,8 +70,10 @@ public class MySQLDatabase implements DatabaseManager {
         AuctionType type = AuctionType.valueOf(set.getString(8));
         boolean isClaimed = set.getBoolean(9);
         String economy = set.getString(10);
+        long duration = readDuration(set);
 
         Auction auction = new Auction(uuid, owner, displayName, item, price, type, economy, endTime, isClaimed);
+        auction.setAuctionDuration(duration);
         if (auction.getAuctionCategory().isEmpty()) {
             AuctionCache.removeUpdatingAuction(uuid);
             return;
@@ -106,15 +126,17 @@ public class MySQLDatabase implements DatabaseManager {
             if (isConnected())
                 this.connection.close();
         } catch (SQLException e) {
-            throw new RuntimeException(e);
+            // Never throw out of shutdown: it runs inside onDisable and would abort the
+            // rest of the disable sequence.
+            Logger.sendConsoleMessage("Error while closing database connection: " + e.getMessage(), Logger.LogLevel.ERROR);
         }
     }
 
     public MySQLDatabase() {
-        ConfigurationSection section = DeluxeAuctions.getInstance().getConfig()
+        ConfigurationSection section = DeluxeAuctions.getInstance().databaseConfig
                 .getConfigurationSection("database.mysql_settings");
         if (section == null) {
-            DeluxeAuctions.getInstance().databaseManager = new SQLiteDatabase();
+            fail("database.mysql_settings section is missing in the config.yml!");
             return;
         }
 
@@ -126,13 +148,12 @@ public class MySQLDatabase implements DatabaseManager {
         DeluxeAuctions.getInstance().dataHandler.debug("MySQL is connecting...");
         this.connection = getConnection();
         if (this.connection == null) {
-            DeluxeAuctions.getInstance().dataHandler.debug("MySQL is not connected, changing database type to SQLite!");
-            DeluxeAuctions.getInstance().databaseManager = new SQLiteDatabase();
+            fail("Could not connect to the MySQL/MariaDB database! Check url, user and password in database.mysql_settings, and set link to com.mysql.cj.jdbc.Driver (MySQL) or org.mariadb.jdbc.Driver (MariaDB).");
             return;
         }
         DeluxeAuctions.getInstance().dataHandler.debug("MySQL is successfully connected!");
 
-        String prefix = DeluxeAuctions.getInstance().configFile.getString("database.table_prefix", "");
+        String prefix = DeluxeAuctions.getInstance().databaseConfig.getString("database.table_prefix", "");
         this.auctions = prefix + "auctions";
         this.stats = prefix + "stats";
         this.items = prefix + "items";
@@ -150,7 +171,8 @@ public class MySQLDatabase implements DatabaseManager {
                                 "end_time INT(11), " +
                                 "type TEXT, " +
                                 "claimed BOOL, " +
-                                "economy TEXT);");
+                                "economy TEXT, " +
+                        "duration BIGINT DEFAULT 0);");
 
                 PreparedStatement statement2 = connection
                         .prepareStatement("CREATE TABLE IF NOT EXISTS " + this.items + " (" +
@@ -195,21 +217,112 @@ public class MySQLDatabase implements DatabaseManager {
             e.printStackTrace();
         }
 
+        // Listing duration, used to relist an expired auction for the same length of time.
+        try {
+            Connection connection = getConnection();
+            if (connection != null)
+                try (PreparedStatement checkColumn = connection.prepareStatement("SHOW COLUMNS FROM " + this.auctions + " LIKE 'duration';");
+                     ResultSet resultSet = checkColumn.executeQuery()) {
+                    if (!resultSet.next())
+                        try (PreparedStatement addColumn = connection.prepareStatement("ALTER TABLE " + this.auctions + " ADD COLUMN duration BIGINT DEFAULT 0;")) {
+                            addColumn.executeUpdate();
+                            DeluxeAuctions.getInstance().dataHandler.debug("Column 'duration' has been added to " + this.auctions + " table.");
+                        }
+                }
+        } catch (SQLException e) {
+            // Another server sharing this database may have added it a moment earlier.
+            if (e.getMessage() == null || !e.getMessage().toLowerCase().contains("duplicate"))
+                e.printStackTrace();
+        }
+
         DeluxeAuctions.getInstance().dataHandler.debug("MySQL is connected!");
     }
 
-    public Connection getConnection() {
-        try {
-            if (isConnected())
-                return this.connection;
+    // The plugin cannot work without its database, so this is reported in the console instead of staying in the loading state.
+    private void fail(String message) {
+        this.failed = true;
+        Logger.sendConsoleMessage(message, Logger.LogLevel.ERROR);
+    }
 
-            Class.forName(this.link != null && !this.link.isEmpty() ? this.link : "com.mysql.jdbc.Driver");
-            return this.connection = DriverManager.getConnection(this.url, this.user, this.password);
-        } catch (SQLException | ClassNotFoundException throwable) {
-            throwable.printStackTrace();
+    // The configured driver class is tried first, then the other common MySQL/MariaDB driver classes.
+    private void loadDriver() throws ClassNotFoundException {
+        List<String> drivers = new ArrayList<>();
+        if (this.link != null && !this.link.isEmpty())
+            drivers.add(this.link);
+        if (this.url != null && this.url.startsWith("jdbc:mariadb:"))
+            drivers.add("org.mariadb.jdbc.Driver");
+        drivers.addAll(Arrays.asList("com.mysql.cj.jdbc.Driver", "org.mariadb.jdbc.Driver", "com.mysql.jdbc.Driver"));
+
+        ClassNotFoundException first = null;
+        for (String driver : drivers) {
+            try {
+                Class.forName(driver);
+                return;
+            } catch (ClassNotFoundException e) {
+                if (first == null)
+                    first = e;
+            }
         }
 
-        return null;
+        throw first;
+    }
+
+    public Connection getConnection() {
+        synchronized (this.connectionLock) {
+            try {
+                if (connectionUsable())
+                    return this.connection;
+
+                // The cached handle is null, locally closed, or was silently dropped by the
+                // server after wait_timeout. isClosed() never reports a server-side drop, so a
+                // stale socket would otherwise be handed out and fail on the next statement
+                // (CommunicationsException). Discard it and open a fresh connection.
+                closeQuietly(this.connection);
+
+                loadDriver();
+                this.connection = DriverManager.getConnection(this.url, this.user, this.password);
+                this.lastValidated = System.currentTimeMillis();
+                return this.connection;
+            } catch (SQLException | ClassNotFoundException throwable) {
+                throwable.printStackTrace();
+            }
+
+            return null;
+        }
+    }
+
+    // Validates the cached connection before reuse. Unlike isClosed(), isValid() actually
+    // probes the server, which is the only reliable way to detect a wait_timeout drop. The
+    // probe is throttled to once per VALIDATE_INTERVAL_MS so busy periods don't add a round
+    // trip to every query.
+    private boolean connectionUsable() {
+        if (this.connection == null)
+            return false;
+
+        try {
+            if (this.connection.isClosed())
+                return false;
+
+            if (System.currentTimeMillis() - this.lastValidated < VALIDATE_INTERVAL_MS)
+                return true;
+
+            boolean valid = this.connection.isValid(2);
+            if (valid)
+                this.lastValidated = System.currentTimeMillis();
+            return valid;
+        } catch (SQLException e) {
+            return false;
+        }
+    }
+
+    private void closeQuietly(Connection connection) {
+        if (connection == null)
+            return;
+
+        try {
+            connection.close();
+        } catch (SQLException ignored) {
+        }
     }
 
     public boolean isConnected() {
@@ -250,6 +363,9 @@ public class MySQLDatabase implements DatabaseManager {
     //
 
     public boolean loadAuctions() {
+        if (this.failed)
+            return false;
+
         String sql = "SELECT * FROM " + this.auctions;
         runTask(() -> {
             try (PreparedStatement statement = getConnection().prepareStatement(sql)) {
@@ -261,14 +377,19 @@ public class MySQLDatabase implements DatabaseManager {
                     if (DeluxeAuctions.getInstance().disabled)
                         return;
 
-                    load(set);
-                    i++;
+                    try {
+                        load(set);
+                        i++;
+                    } catch (Exception e) {
+                        Logger.sendConsoleMessage("An auction could not be loaded and was skipped: " + e, Logger.LogLevel.ERROR);
+                    }
                 }
 
                 start();
                 Logger.sendConsoleMessage("&f" + i + " %level_color%auctions loaded in &f"
                         + (System.currentTimeMillis() - time) + " ms%level_color%!", Logger.LogLevel.INFO);
-            } catch (SQLException x) {
+            } catch (Exception x) {
+                Logger.sendConsoleMessage("Auctions could not be loaded from the database, so the plugin stays locked! Check your database settings.", Logger.LogLevel.ERROR);
                 x.printStackTrace();
             }
         });
@@ -379,20 +500,44 @@ public class MySQLDatabase implements DatabaseManager {
     // SAVE FUNCTIONS
     public void saveAuctions() {
         String sql = "REPLACE INTO " + this.auctions
-                + " (uuid, owner, display_name, item, bids, price, end_time, type, claimed, economy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+                + " (uuid, owner, display_name, item, bids, price, end_time, type, claimed, economy, duration) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
         runTask(() -> {
-            try (PreparedStatement statement = getConnection().prepareStatement(sql)) {
-                int i = 0;
-                long time = System.currentTimeMillis();
+            Connection connection = getConnection();
+            if (connection == null)
+                return;
+
+            // Wrap the bulk save in a single transaction + commit only on shutdown, where it
+            // runs on the main thread: one commit instead of one-per-row keeps it short. During
+            // normal async runtime saves we stay on autocommit so a background thread never
+            // flips the shared connection's commit mode under another save.
+            boolean transactional = DeluxeAuctions.getInstance().disabled;
+            boolean previousAutoCommit = true;
+
+            long time = System.currentTimeMillis();
+            int saved = 0;
+            int skipped = 0;
+            int batched = 0;
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                if (transactional) {
+                    previousAutoCommit = connection.getAutoCommit();
+                    connection.setAutoCommit(false);
+                }
+
                 for (Auction auction : AuctionCache.getAuctions().values()) {
+                    String base64 = Utils.itemToBase64(auction.getAuctionItem());
+                    // Skip auctions whose item cannot be serialized (nested container/bundle
+                    // bombs) or is too large to ever load back: writing it would replace the
+                    // last good row with empty data, so leave the stored row untouched.
+                    if (auction.getAuctionItem() != null && (base64.isEmpty() || base64.length() > 1_398_102)) {
+                        skipped++;
+                        continue;
+                    }
+
                     StringBuilder playerBids = new StringBuilder();
                     List<PlayerBid> bids = auction.getAuctionBids().getPlayerBids();
                     if (!bids.isEmpty()) {
-                        for (PlayerBid bid : bids) {
-                            String string = bid.toString();
-
-                            playerBids.append(",,").append(string);
-                        }
+                        for (PlayerBid bid : bids)
+                            playerBids.append(",,").append(bid.toString());
 
                         playerBids.delete(0, 2);
                     }
@@ -400,30 +545,52 @@ public class MySQLDatabase implements DatabaseManager {
                     statement.setString(1, auction.getAuctionUUID().toString());
                     statement.setString(2, auction.getAuctionOwner().toString());
                     statement.setString(3, auction.getAuctionOwnerDisplayName());
-                    statement.setString(4, Utils.itemToBase64(auction.getAuctionItem()));
+                    statement.setString(4, base64);
                     statement.setString(5, playerBids.toString());
                     statement.setDouble(6, auction.getAuctionPrice());
                     statement.setLong(7, auction.getAuctionEndTime());
                     statement.setString(8, auction.getAuctionType().name());
                     statement.setBoolean(9, auction.isSellerClaimed());
-                    statement.setString(10, auction.getEconomy().getKey());
+                    statement.setString(10, auction.getEconomyKey());
+                    statement.setLong(11, auction.getAuctionDuration());
 
-                    statement.execute();
-                    i++;
+                    statement.addBatch();
+                    saved++;
+                    if (++batched >= 1000) {
+                        statement.executeBatch();
+                        batched = 0;
+                    }
                 }
 
-                Logger.sendConsoleMessage("&f" + i + " %level_color%auctions saved in &f"
-                        + (System.currentTimeMillis() - time) + " ms%level_color%!", Logger.LogLevel.INFO);
+                if (batched > 0)
+                    statement.executeBatch();
+                if (transactional)
+                    connection.commit();
+
+                Logger.sendConsoleMessage("&f" + saved + " %level_color%auctions saved in &f"
+                        + (System.currentTimeMillis() - time) + " ms%level_color%!"
+                        + (skipped > 0 ? " &7(" + skipped + " skipped)" : ""), Logger.LogLevel.INFO);
                 DeluxeAuctions.getInstance().converting = false;
             } catch (SQLException x) {
+                if (transactional)
+                    try {
+                        connection.rollback();
+                    } catch (SQLException ignored) {
+                    }
                 handleSQLException(x, this::saveAuctions);
+            } finally {
+                if (transactional)
+                    try {
+                        connection.setAutoCommit(previousAutoCommit);
+                    } catch (SQLException ignored) {
+                    }
             }
         });
     }
 
     public void saveAuction(Auction auction) {
         String sql = "REPLACE INTO " + this.auctions
-                + " (uuid, owner, display_name, item, bids, price, end_time, type, claimed, economy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                + " (uuid, owner, display_name, item, bids, price, end_time, type, claimed, economy, duration) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         runTask(() -> {
             StringBuilder playerBids = new StringBuilder();
             List<PlayerBid> bids = auction.getAuctionBids().getPlayerBids();
@@ -437,17 +604,25 @@ public class MySQLDatabase implements DatabaseManager {
                 playerBids.delete(0, 2);
             }
 
+            String base64 = Utils.itemToBase64(auction.getAuctionItem());
+            if (auction.getAuctionItem() != null && (base64.isEmpty() || base64.length() > 1_398_102)) {
+                Logger.sendConsoleMessage("Skipped saving unserializable auction &f" + auction.getAuctionUUID(), Logger.LogLevel.WARN);
+                AuctionCache.removeUpdatingAuction(auction.getAuctionUUID());
+                return;
+            }
+
             try (PreparedStatement statement = getConnection().prepareStatement(sql)) {
                 statement.setString(1, auction.getAuctionUUID().toString());
                 statement.setString(2, auction.getAuctionOwner().toString());
                 statement.setString(3, auction.getAuctionOwnerDisplayName());
-                statement.setString(4, Utils.itemToBase64(auction.getAuctionItem()));
+                statement.setString(4, base64);
                 statement.setString(5, playerBids.toString());
                 statement.setDouble(6, auction.getAuctionPrice());
                 statement.setLong(7, auction.getAuctionEndTime());
                 statement.setString(8, auction.getAuctionType().name());
                 statement.setBoolean(9, auction.isSellerClaimed());
-                statement.setString(10, auction.getEconomy().getKey());
+                statement.setString(10, auction.getEconomyKey());
+                statement.setLong(11, auction.getAuctionDuration());
 
                 statement.execute();
 
@@ -509,6 +684,44 @@ public class MySQLDatabase implements DatabaseManager {
                     DeluxeAuctions.getInstance().multiServerManager.updateStats(uuid);
             } catch (SQLException x) {
                 handleSQLException(x, () -> saveStats(stats));
+            }
+        });
+    }
+
+    public PlayerStats loadStatsSync(UUID uuid) {
+        String sql = "SELECT * FROM " + this.stats + " WHERE uuid = ?";
+        try (PreparedStatement statement = getConnection().prepareStatement(sql)) {
+            statement.setString(1, uuid.toString());
+            ResultSet stat = statement.executeQuery();
+            if (!stat.next())
+                return null;
+
+            PlayerStats data = new PlayerStats(uuid);
+            data.setWonAuctions(stat.getInt(2));
+            data.setLostAuctions(stat.getInt(3));
+            data.setTotalBids(stat.getInt(4));
+            data.setHighestBid(stat.getDouble(5));
+            data.setSpentMoney(stat.getDouble(6));
+            data.setCreatedAuctions(stat.getInt(7));
+            data.setExpiredAuctions(stat.getInt(8));
+            data.setSoldAuctions(stat.getInt(9));
+            data.setEarnedMoney(stat.getDouble(10));
+            data.setTotalFees(stat.getDouble(11));
+            return data;
+        } catch (Exception x) {
+            x.printStackTrace();
+            return null;
+        }
+    }
+
+    public void deleteStats(UUID uuid) {
+        String sql = "DELETE FROM " + this.stats + " WHERE uuid = ?";
+        runTask(() -> {
+            try (PreparedStatement statement = getConnection().prepareStatement(sql)) {
+                statement.setString(1, uuid.toString());
+                statement.execute();
+            } catch (SQLException x) {
+                handleSQLException(x, () -> deleteStats(uuid));
             }
         });
     }

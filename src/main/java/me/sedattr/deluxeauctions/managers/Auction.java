@@ -2,6 +2,7 @@ package me.sedattr.deluxeauctions.managers;
 
 import lombok.Getter;
 import lombok.Setter;
+import me.sedattr.auctionsapi.AuctionHook;
 import me.sedattr.deluxeauctions.DeluxeAuctions;
 import me.sedattr.auctionsapi.events.*;
 import me.sedattr.auctionsapi.cache.AuctionCache;
@@ -25,24 +26,32 @@ public class Auction {
     private final double auctionPrice;
     private final AuctionType auctionType;
     private final AuctionBids auctionBids = new AuctionBids();
-    private final Economy economy;
+    // Stored economy name (null/empty when none) and the resolved economy. The economy plugin may
+    // be hooked after the auctions load, so an unresolved name is looked up again on next use.
+    private final String economyName;
+    private volatile Economy economy;
 
-    private UUID auctionOwner;
-    private String auctionOwnerDisplayName;
+    @Setter private UUID auctionOwner;
+    @Setter private String auctionOwnerDisplayName;
     private long auctionStartTime;
 
     private ItemStack auctionItem;
     private String auctionCategory;
     @Setter private long auctionEndTime;
     @Setter private boolean sellerClaimed = false;
+    // Listing length in seconds as chosen at creation. Persisted so an expired auction can be
+    // relisted for the same duration; 0 means unknown (rows saved before the column existed).
+    @Setter private long auctionDuration;
 
     public Auction(Economy economy, Double price, AuctionType type, long time) {
         this.auctionUUID = UUID.randomUUID();
         this.economy = economy;
+        this.economyName = economy == null ? null : economy.getKey();
         this.auctionPrice = price;
         this.auctionType = type;
         this.auctionStartTime = ZonedDateTime.now().toInstant().getEpochSecond();
         this.auctionEndTime = this.auctionStartTime + time;
+        this.auctionDuration = time;
     }
 
     public Auction(UUID uuid, UUID owner, String displayName, ItemStack item, Double price, AuctionType type, String economy, long end, boolean sellerClaimed) {
@@ -56,15 +65,45 @@ public class Auction {
         this.sellerClaimed = sellerClaimed;
         this.auctionCategory = CategoryCache.getItemCategory(item);
 
-        if (economy == null || economy.isEmpty())
+        this.economyName = economy == null || economy.isEmpty() ? null : economy;
+        if (this.economyName == null)
             this.economy = DeluxeAuctions.getInstance().createEconomy;
         else
-            this.economy = DeluxeAuctions.getInstance().economies.getOrDefault(economy, DeluxeAuctions.getInstance().createEconomy);
+            this.economy = DeluxeAuctions.getInstance().economies.get(this.economyName);
+    }
+
+    /**
+     * The economy of this auction. While its stored economy is not registered yet (late-loading
+     * economy plugin) the current default is returned without being cached, and the name is looked
+     * up again on the next call.
+     */
+    public Economy getEconomy() {
+        Economy resolved = this.economy;
+        if (resolved != null)
+            return resolved;
+
+        DeluxeAuctions instance = DeluxeAuctions.getInstance();
+        if (this.economyName != null) {
+            resolved = instance.economies.get(this.economyName);
+            if (resolved != null) {
+                this.economy = resolved;
+                return resolved;
+            }
+        }
+        return instance.createEconomy;
+    }
+
+    /** Economy key to persist: the stored name while it is unresolved, never the fallback's key. */
+    public String getEconomyKey() {
+        Economy current = getEconomy();
+        if (this.economy == null && this.economyName != null)
+            return this.economyName;
+        return current == null ? "" : current.getKey();
     }
 
     public boolean create(Player player, double totalFee) {
         // NaN/Infinity bypasses comparison-based checks, so reject it before the auction is saved
-        if (!Double.isFinite(this.auctionPrice) || this.auctionPrice <= 0 || !Double.isFinite(totalFee)) {
+        if (!Double.isFinite(this.auctionPrice) || this.auctionPrice <= 0 || !Double.isFinite(totalFee) || totalFee < 0) {
             Utils.sendMessage(player, "wrong_price");
             return false;
         }
@@ -75,7 +114,7 @@ public class Auction {
             return false;
         }
 
-        double balance = this.economy.getManager().getBalance(player);
+        double balance = getEconomy().getManager().getBalance(player);
         if (balance < totalFee) {
             Utils.playSound(player, "not_enough_money");
             Utils.sendMessage(player, "not_enough_money", new PlaceholderUtil()
@@ -85,6 +124,14 @@ public class Auction {
 
         this.auctionCategory = CategoryCache.getItemCategory(item);
         if (this.auctionCategory.isEmpty()) {
+            Utils.sendMessage(player, "unsellable_item");
+            return false;
+        }
+
+        // Reject deeply-nested container items (shulker/bundle "bombs"): they overflow the NBT
+        // codec on save and used to crash plugin shutdown. Treated as unsellable.
+        if (Utils.isItemTooComplex(item)) {
+            DeluxeAuctions.getInstance().dataHandler.debug("Player (" + player.getUniqueId() + ") tried to list an over-nested item; rejected.");
             Utils.sendMessage(player, "unsellable_item");
             return false;
         }
@@ -103,7 +150,7 @@ public class Auction {
         if (!status)
             return false;
 
-        if (!this.economy.getManager().removeBalance(player, totalFee))
+        if (!getEconomy().getManager().removeBalance(player, totalFee))
             return false;
 
         playerPreferences.setCreateEconomy(DeluxeAuctions.getInstance().createEconomy);
@@ -123,6 +170,109 @@ public class Auction {
         DeluxeAuctions.getInstance().databaseManager.saveAuction(this);
         DeluxeAuctions.getInstance().databaseManager.saveStats(stats);
         return true;
+    }
+
+    /**
+     * Whether this auction ran out without a single bid or purchase and the seller has not taken
+     * the item back yet: the only state in which it can be relisted.
+     */
+    public boolean isExpiredUnsold() {
+        return !this.sellerClaimed
+                && this.auctionBids.getPlayerBids().isEmpty()
+                && ZonedDateTime.now().toInstant().getEpochSecond() > this.auctionEndTime;
+    }
+
+    /**
+     * Puts an expired, unsold auction back on sale in place: same UUID, item, price, type and
+     * economy, with a fresh start/end time. The item never leaves the database row, so there is
+     * no window in which it exists both in the player's inventory and on the auction house.
+     *
+     * @return empty string on success, otherwise the messages.yml key explaining the failure
+     */
+    public synchronized String relist(Player player, long duration, double totalFee) {
+        Economy economy = getEconomy();
+        if (AuctionCache.getAuction(this.auctionUUID) == null)
+            return "refreshing";
+
+        if (!player.getUniqueId().equals(this.auctionOwner))
+            return "relist_not_expired";
+
+        if (!isExpiredUnsold())
+            return "relist_not_expired";
+
+        if (duration <= 0 || !Double.isFinite(totalFee) || totalFee < 0
+                || !Double.isFinite(this.auctionPrice) || this.auctionPrice <= 0)
+            return "wrong_price";
+
+        if (this.auctionItem == null || this.auctionItem.getType().equals(Material.AIR))
+            return "item_not_found";
+
+        if (AuctionHook.isAuctionTypeDisabled(this.auctionType.name()))
+            return "relist_disabled_type";
+
+        if (this.auctionPrice > AuctionHook.getPriceLimit(player, "price_limit"))
+            return "relist_price_limit";
+
+        String sellable = AuctionHook.isSellable(player, this.auctionItem);
+        if (!sellable.isEmpty())
+            return sellable;
+
+        if (Utils.isItemTooComplex(this.auctionItem))
+            return "unsellable_item";
+
+        if (Utils.isLaggy(player))
+            return "laggy";
+
+        if (AuctionCache.isAuctionUpdating(this.auctionUUID))
+            return "refreshing";
+
+        if (DeluxeAuctions.getInstance().multiServerManager != null && DeluxeAuctions.getInstance().multiServerManager.isAuctionUpdating(this.auctionUUID))
+            return "refreshing";
+
+        if (economy.getManager().getBalance(player) < totalFee)
+            return "relist_not_enough_money";
+
+        AuctionCache.addUpdatingAuction(this.auctionUUID);
+
+        // Listeners see the auction as it will be listed (a fresh create has its end time set
+        // before the event too): e.g. the Skript check that a listing must not outlive an
+        // expiring item compares against auctionEndTime. Rolled back if anything refuses.
+        long oldStartTime = this.auctionStartTime;
+        long oldEndTime = this.auctionEndTime;
+        long now = ZonedDateTime.now().toInstant().getEpochSecond();
+        this.auctionStartTime = now;
+        this.auctionEndTime = now + duration;
+
+        AuctionCreateEvent event = new AuctionCreateEvent(player, this);
+        Bukkit.getPluginManager().callEvent(event);
+        if (event.isCancelled()) {
+            this.auctionStartTime = oldStartTime;
+            this.auctionEndTime = oldEndTime;
+            AuctionCache.removeUpdatingAuction(this.auctionUUID);
+            return "relist_failed";
+        }
+
+        if (totalFee > 0 && !economy.getManager().removeBalance(player, totalFee)) {
+            this.auctionStartTime = oldStartTime;
+            this.auctionEndTime = oldEndTime;
+            AuctionCache.removeUpdatingAuction(this.auctionUUID);
+            return "relist_not_enough_money";
+        }
+
+        this.auctionDuration = duration;
+        this.auctionOwnerDisplayName = !player.getDisplayName().isEmpty() ? player.getDisplayName() : player.getName();
+
+        PlayerStats stats = PlayerCache.getStats(this.auctionOwner);
+        stats.addCreatedAuction();
+        stats.addTotalFees(totalFee);
+
+        DeluxeAuctions.getInstance().dataHandler.writeToLog("[PLAYER RELISTED AUCTION] " + player.getName() + " (" + player.getUniqueId() + ") relisted " + this.auctionType + " auction for " + Utils.getDisplayName(this.auctionItem) + " (" + this.auctionUUID + ") at " + this.auctionPrice + " for " + duration + "s, fee " + totalFee + "!");
+        DeluxeAuctions.getInstance().dataHandler.debug("Player (" + player.getUniqueId() + ") relisted auction (" + this.auctionUUID + ")!");
+
+        // saveAuction clears the updating flag and tells the other servers to reload this row.
+        DeluxeAuctions.getInstance().databaseManager.saveAuction(this);
+        DeluxeAuctions.getInstance().databaseManager.saveStats(stats);
+        return "";
     }
 
     public boolean isEnded() {
@@ -226,6 +376,7 @@ public class Auction {
     }
 
     public synchronized boolean placeBid(Player player, double price) {
+        Economy economy = getEconomy();
         if (AuctionCache.getAuction(this.auctionUUID) == null) {
             DeluxeAuctions.getInstance().dataHandler.debug("Auction (" + this.auctionUUID + ") is not found in the auction list, it can't be sold again!");
             return false;
@@ -250,7 +401,7 @@ public class Auction {
         }
 
         // Check if player's balance is not enough
-        if (this.economy.getManager().getBalance(player) < price) {
+        if (economy.getManager().getBalance(player) < price) {
             DeluxeAuctions.getInstance().dataHandler.debug("Player (" + player.getUniqueId() + ") does not enough have money for auction (" + this.auctionUUID + ")!");
             return false;
         }
@@ -323,7 +474,7 @@ public class Auction {
         PlayerBid highestBid = this.auctionBids.getHighestBid();
         if (highestBid != null && !highestBid.isCollected()) {
             OfflinePlayer offlinePlayer = Bukkit.getOfflinePlayer(highestBid.getBidOwner());
-            if (!this.economy.getManager().addBalance(offlinePlayer, highestBid.getBidPrice())) {
+            if (!economy.getManager().addBalance(offlinePlayer, highestBid.getBidPrice())) {
                 // Refund failed — cancel entire operation
                 AuctionCache.removeUpdatingAuction(this.auctionUUID);
                 Utils.sendMessage(player, "refreshing");
@@ -333,11 +484,11 @@ public class Auction {
         }
 
         // Charge new bidder
-        if (!this.economy.getManager().removeBalance(player, price)) {
+        if (!economy.getManager().removeBalance(player, price)) {
             // New bidder can't pay — rollback previous bidder's refund
             if (highestBid != null && highestBid.isCollected()) {
                 OfflinePlayer offlinePlayer = Bukkit.getOfflinePlayer(highestBid.getBidOwner());
-                this.economy.getManager().removeBalance(offlinePlayer, highestBid.getBidPrice());
+                economy.getManager().removeBalance(offlinePlayer, highestBid.getBidPrice());
                 highestBid.setCollected(false);
             }
             AuctionCache.removeUpdatingAuction(this.auctionUUID);
@@ -361,6 +512,7 @@ public class Auction {
     }
 
     public synchronized boolean purchase(Player player) {
+        Economy economy = getEconomy();
         if (AuctionCache.getAuction(this.auctionUUID) == null) {
             DeluxeAuctions.getInstance().dataHandler.debug("Auction (" + this.auctionUUID + ") is not found in the auction list, it can't be sold again!");
             return false;
@@ -385,9 +537,9 @@ public class Auction {
         }
 
         // Balance check
-        if (this.economy.getManager().getBalance(player) < this.auctionPrice) {
+        if (economy.getManager().getBalance(player) < this.auctionPrice) {
             DeluxeAuctions.getInstance().dataHandler.debug("Player (" + player.getUniqueId() + ") does not enough have money for auction (" + this.auctionUUID + ")!");
-            Utils.sendMessage(player, "not_enough_money", new PlaceholderUtil().addPlaceholder("%required_money%", DeluxeAuctions.getInstance().numberFormat.format(this.auctionPrice-this.economy.getManager().getBalance(player))));
+            Utils.sendMessage(player, "not_enough_money", new PlaceholderUtil().addPlaceholder("%required_money%", DeluxeAuctions.getInstance().numberFormat.format(this.auctionPrice-economy.getManager().getBalance(player))));
             return false;
         }
 
@@ -450,14 +602,14 @@ public class Auction {
         AuctionCache.addUpdatingAuction(this.auctionUUID);
 
         // Re-check balance right before deduction to minimize race window
-        if (this.economy.getManager().getBalance(player) < this.auctionPrice) {
+        if (economy.getManager().getBalance(player) < this.auctionPrice) {
             AuctionCache.removeUpdatingAuction(this.auctionUUID);
             Utils.sendMessage(player, "not_enough_money", new PlaceholderUtil().addPlaceholder("%required_money%", DeluxeAuctions.getInstance().numberFormat.format(this.auctionPrice)));
             return false;
         }
 
         // Deduct balance first
-        if (!this.economy.getManager().removeBalance(player, this.auctionPrice)) {
+        if (!economy.getManager().removeBalance(player, this.auctionPrice)) {
             AuctionCache.removeUpdatingAuction(this.auctionUUID);
             return false;
         }
@@ -465,7 +617,7 @@ public class Auction {
         // Give item -- rollback balance if inventory is full
         HashMap<Integer, ItemStack> leftover = player.getInventory().addItem(this.auctionItem.clone());
         if (!leftover.isEmpty()) {
-            this.economy.getManager().addBalance(player, this.auctionPrice);
+            economy.getManager().addBalance(player, this.auctionPrice);
             AuctionCache.removeUpdatingAuction(this.auctionUUID);
             Utils.sendMessage(player, "no_empty_slot");
             return false;
@@ -574,7 +726,7 @@ public class Auction {
             stats.addExpiredAuction();
         } else {
             DeluxeAuctions.getInstance().dataHandler.writeToLog("[SELLER COLLECTED AUCTION] " + player.getName() + " (" + player.getUniqueId() + ") collected " + highestBid.getBidPrice() + " COINS from " + Utils.getDisplayName(this.auctionItem) + " (" + this.auctionUUID + ") auction!");
-            if (!this.economy.getManager().addBalance(player, highestBid.getBidPrice())) {
+            if (!getEconomy().getManager().addBalance(player, highestBid.getBidPrice())) {
                 this.sellerClaimed = false;
                 AuctionCache.removeUpdatingAuction(this.auctionUUID);
                 return "";
@@ -696,7 +848,7 @@ public class Auction {
             DeluxeAuctions.getInstance().dataHandler.writeToLog("[BUYER COLLECTED AUCTION] " + player.getName() + " (" + player.getUniqueId() + ") collected from " + Utils.getDisplayName(this.auctionItem) + " (" + this.auctionUUID + ") auction!");
 
             if (!isClaimed) {
-                if (!this.economy.getManager().addBalance(player, playerBid.getBidPrice())) {
+                if (!getEconomy().getManager().addBalance(player, playerBid.getBidPrice())) {
                     playerBid.setCollected(false);
                     AuctionCache.removeUpdatingAuction(this.auctionUUID);
                     return "";

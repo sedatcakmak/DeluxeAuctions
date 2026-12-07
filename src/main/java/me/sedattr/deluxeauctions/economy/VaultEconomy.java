@@ -9,24 +9,34 @@ public class VaultEconomy implements EconomyManager {
     private Economy economy;
 
     public VaultEconomy() {
-        RegisteredServiceProvider<Economy> rsp = Bukkit.getServer().getServicesManager().getRegistration(Economy.class);
-        if (rsp == null)
-            return;
+        provider();
+    }
 
-        this.economy = rsp.getProvider();
+    // The Vault provider (EssentialsX, CMI...) may register after this plugin is enabled, so it is looked up again when missing.
+    private Economy provider() {
+        if (this.economy == null) {
+            RegisteredServiceProvider<Economy> rsp = Bukkit.getServer().getServicesManager().getRegistration(Economy.class);
+            if (rsp != null)
+                this.economy = rsp.getProvider();
+        }
+
+        return this.economy;
     }
 
     public boolean addBalance(OfflinePlayer player, Double count) {
-        return this.economy.depositPlayer(player, count).transactionSuccess();
+        Economy provider = provider();
+        return provider != null && provider.depositPlayer(player, count).transactionSuccess();
     }
 
     @Override
     public boolean removeBalance(OfflinePlayer player, Double count) {
-        return this.economy.withdrawPlayer(player, count).transactionSuccess();
+        Economy provider = provider();
+        return provider != null && provider.withdrawPlayer(player, count).transactionSuccess();
     }
 
     @Override
     public double getBalance(OfflinePlayer player) {
-        return this.economy.getBalance(player);
+        Economy provider = provider();
+        return provider == null ? 0 : provider.getBalance(player);
     }
 }

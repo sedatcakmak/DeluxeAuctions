@@ -83,6 +83,12 @@ public class InputMenu {
     // When ViaVersion is absent the server is native, so every client is modern -> dialog capable.
     private boolean supportsDialog(Player player) {
         try {
+            Class.forName("io.papermc.paper.dialog.Dialog");
+        } catch (Throwable ignored) {
+            return false; // the server itself has no dialog API (Spigot or older than 1.21.6)
+        }
+
+        try {
             Class<?> via = Class.forName("com.viaversion.viaversion.api.Via");
             Object api = via.getMethod("getAPI").invoke(null);
             Object protocol = api.getClass().getMethod("getPlayerVersion", UUID.class).invoke(api, player.getUniqueId());
@@ -98,6 +104,12 @@ public class InputMenu {
     }
 
     private void signInput(Player player, MenuManager menuManager) {
+        // SignGUI schedules with the Bukkit scheduler, which Folia does not have.
+        if (TaskUtils.isFolia) {
+            anvilInput(player, menuManager);
+            return;
+        }
+
         String textType = menuManager.getClass().equals(AuctionsMenu.class) ? "text" : "number";
 
         List<String> lines = DeluxeAuctions.getInstance().messagesFile.getStringList("input_lines.sign." + textType);
@@ -108,7 +120,7 @@ public class InputMenu {
                         .callHandlerSynchronously(DeluxeAuctions.getInstance())
                         .setHandler((p, entry) -> {
                             String result = entry.getLineWithoutColor(0).trim();
-                            TaskUtils.runLater(() -> menuManager.inputResult(result), 1L);
+                            TaskUtils.runLater(player, () -> menuManager.inputResult(result), 1L);
 
                             return Collections.emptyList();
                         }).build();
@@ -132,7 +144,7 @@ public class InputMenu {
                         }
 
                         String result = state.getText().trim();
-                        TaskUtils.runLater(() -> menuManager.inputResult(result), 1L);
+                        TaskUtils.runLater(player, () -> menuManager.inputResult(result), 1L);
 
                         return Collections.singletonList(AnvilGUI.ResponseAction.close());
                     }).text(Utils.colorize((DeluxeAuctions.getInstance().messagesFile.getString("input_lines.anvil." + textType))))
@@ -140,7 +152,7 @@ public class InputMenu {
                     .plugin(DeluxeAuctions.getInstance());
 
             if (TaskUtils.isFolia)
-                builder.mainThreadExecutor((command) -> Bukkit.getGlobalRegionScheduler().execute(DeluxeAuctions.getInstance(), command));
+                builder.mainThreadExecutor((command) -> TaskUtils.run(player, command));
 
             builder.open(player);
         } catch (Throwable throwable) {
@@ -177,29 +189,7 @@ public class InputMenu {
             buttonStr = "&aConfirm";
 
         try {
-            Component title = toComponent(titleStr);
-
-            TextDialogInput input = DialogInput.text("da_input", title)
-                    .labelVisible(false)
-                    .width(300)
-                    .maxLength(128)
-                    .build();
-
-            ActionButton submit = ActionButton.builder(toComponent(buttonStr))
-                    .action(DialogAction.customClick((view, audience) -> {
-                        String raw = view.getText("da_input");
-                        String result = (raw == null ? "" : raw).trim();
-                        TaskUtils.runLater(() -> menuManager.inputResult(result), 1L);
-                    }, ClickCallback.Options.builder().build()))
-                    .build();
-
-            DialogBase base = DialogBase.builder(title)
-                    .canCloseWithEscape(true)
-                    .inputs(Collections.singletonList(input))
-                    .build();
-
-            Dialog dialog = Dialog.create(builder -> builder.empty().base(base).type(DialogType.notice(submit)));
-            player.showDialog(dialog);
+            DialogInputs.show(player, menuManager, titleStr, buttonStr);
         } catch (Throwable throwable) {
             chatInput(player, menuManager);
         }
@@ -228,7 +218,36 @@ public class InputMenu {
         return true;
     }
 
-    private Component toComponent(String legacy) {
-        return LegacyComponentSerializer.legacyAmpersand().deserialize(legacy == null ? "" : legacy);
+    // Paper dialog API (1.21.6+). Kept in its own class so servers without it never load these types (chat input is used instead).
+    private static final class DialogInputs {
+        private static void show(Player player, MenuManager menuManager, String titleStr, String buttonStr) {
+            Component title = toComponent(titleStr);
+
+            TextDialogInput input = DialogInput.text("da_input", title)
+                    .labelVisible(false)
+                    .width(300)
+                    .maxLength(128)
+                    .build();
+
+            ActionButton submit = ActionButton.builder(toComponent(buttonStr))
+                    .action(DialogAction.customClick((view, audience) -> {
+                        String raw = view.getText("da_input");
+                        String result = (raw == null ? "" : raw).trim();
+                        TaskUtils.runLater(player, () -> menuManager.inputResult(result), 1L);
+                    }, ClickCallback.Options.builder().build()))
+                    .build();
+
+            DialogBase base = DialogBase.builder(title)
+                    .canCloseWithEscape(true)
+                    .inputs(Collections.singletonList(input))
+                    .build();
+
+            Dialog dialog = Dialog.create(builder -> builder.empty().base(base).type(DialogType.notice(submit)));
+            player.showDialog(dialog);
+        }
+
+        private static Component toComponent(String legacy) {
+            return LegacyComponentSerializer.legacyAmpersand().deserialize(legacy == null ? "" : legacy);
+        }
     }
 }

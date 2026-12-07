@@ -3,6 +3,7 @@ package me.sedattr.deluxeauctions.managers;
 import lombok.Getter;
 import me.sedattr.deluxeauctions.DeluxeAuctions;
 import me.sedattr.deluxeauctions.economy.*;
+import me.sedattr.deluxeauctions.others.Logger;
 import me.sedattr.deluxeauctions.others.Utils;
 import org.bukkit.Bukkit;
 import org.bukkit.configuration.ConfigurationSection;
@@ -12,6 +13,7 @@ import org.bukkit.inventory.ItemStack;
 public class Economy {
     private final String key;
     private final String name;
+    private final String filterName;
     private final String type;
     private final String text;
     private final String permission;
@@ -19,23 +21,28 @@ public class Economy {
     private EconomyManager manager;
     private final ItemStack item;
     private final int slot;
+    private final Boolean roundDurationPricing;
 
     public Economy(String type) {
         this.type = type;
         this.name = type;
+        this.filterName = null;
         this.key = "economy";
         this.text = "%price%";
         this.enabled = true;
         this.permission = "";
         this.item = null;
         this.slot = 0;
+        this.roundDurationPricing = null;
 
         switch (this.type) {
             case "coins_engine":
                 if (!Bukkit.getServer().getPluginManager().isPluginEnabled("CoinsEngine"))
                     break;
 
-                this.manager = new CoinsEngineEconomy(DeluxeAuctions.getInstance().configFile.getString("economy.coinsengine_settings.currency_name", "coins"));
+                CoinsEngineEconomy legacyCoinsEngine = new CoinsEngineEconomy(DeluxeAuctions.getInstance().configFile.getString("economy.coinsengine_settings.currency_name", "coins"));
+                if (legacyCoinsEngine.isAvailable())
+                    this.manager = legacyCoinsEngine;
                 break;
             case "ed_prison":
                 if (!Bukkit.getServer().getPluginManager().isPluginEnabled("EdPrison"))
@@ -106,19 +113,23 @@ public class Economy {
     public Economy(ConfigurationSection section) {
         this.key = section.getName();
         this.name = section.getString("name", "");
+        this.filterName = section.getString("filter_name");
         this.type = section.getString("type", "");
         this.text = section.getString("text", "");
         this.permission = section.getString("permission", "");
         this.enabled = section.getBoolean("enabled", false);
         this.slot = section.getInt("item.slot", 0);
         this.item = Utils.createItemFromSection(section.getConfigurationSection("item"), null);
+        this.roundDurationPricing = section.isSet("round_duration_pricing") ? section.getBoolean("round_duration_pricing") : null;
 
         switch (this.type) {
             case "coins_engine":
-                if (!Bukkit.getServer().getPluginManager().isPluginEnabled("EdPrison"))
+                if (!Bukkit.getServer().getPluginManager().isPluginEnabled("CoinsEngine"))
                     break;
 
-                this.manager = new CoinsEngineEconomy(section.getString("coinsengine_currency", "coins"));
+                CoinsEngineEconomy coinsEngine = new CoinsEngineEconomy(section.getString("coinsengine_currency", "coins"));
+                if (coinsEngine.isAvailable())
+                    this.manager = coinsEngine;
                 break;
             case "ed_prison":
                 if (!Bukkit.getServer().getPluginManager().isPluginEnabled("EdPrison"))
@@ -184,6 +195,11 @@ public class Economy {
                 this.manager = new VaultEconomy();
         }
         
+        if (this.manager == null && this.enabled && !this.type.isEmpty()) {
+            Logger.sendConsoleMessage("Economy &f" + this.key + " %level_color%(" + this.type + ") is not available yet, it will be checked again after the server is fully loaded.", Logger.LogLevel.WARN);
+            DeluxeAuctions.getInstance().economyRetry = true;
+        }
+
         if (this.manager == null || !this.enabled || this.type.isEmpty() || this.key.isEmpty() || this.name.isEmpty() || this.text.isEmpty())
             return;
 

@@ -42,7 +42,7 @@ public class ChatInput {
             HandlerList.unregisterAll(listener);
             ChatInput.this.listening = false;
 
-            TaskUtils.run(() -> {
+            TaskUtils.run(player, () -> {
                 String result = e.getMessage().trim();
 
                 handler.onChat(result);

@@ -28,6 +28,7 @@
 
 # ALL ECONOMY TYPES:
 # vault
+# coins_engine: you need to add coinsengine_currency line for the currency name (the currency id from CoinsEngine, example: coins). CoinsEngine plugin must be installed.
 # ed_prison: you need to add edprison_currency line for the currency name
 # item (Vanilla Minecraft Items): you need to add item_currency line for the currency name
 # xp
@@ -39,6 +40,31 @@
 # token_manager
 # ultra_economy: you need to add ultraeconomy_currency line for the currency name
 # yaml: you need to add yaml_folder_name, yaml_file_name and yaml_node_text lines for the currency
+#
+# Optional per-economy settings:
+#   round_duration_pricing: true   # round this currency's fees to whole numbers, minimum 1
+#                                  # (overrides settings.round_duration_pricing in config.yml)
+#   filter_name: "&6Coins"         # name shown in the auctions filter currency list
+#                                  # (falls back to "name" if not set)
+# CoinsEngine example (remove the # at the beginning of the lines to use it):
+#coins_economy:
+#  enabled: true
+#  type: coins_engine
+#  coinsengine_currency: "coins" # currency id in CoinsEngine, the console shows an error if this currency is not found
+#  name: "Coins"
+#  text: "&6%price% coins"
+#  permission: ""
+#  item:
+#    material: GOLD_NUGGET
+#    name: "&6Coins Economy"
+#    slot: 13
+#    lore:
+#      - "&7You can use coins for this auction!"
+#      - ""
+#      - "&eClick to select!"
+
+# NOTE: Economy plugins that load after DeluxeAuctions are checked again right after the server starts.
+# If an economy is still missing after the server started, use /ahadmin reload once its plugin is loaded.
 vault_economy:
   enabled: true
   type: vault
@@ -57,7 +83,7 @@ vault_economy:
 diamond_economy:
   enabled: false
   type: item
-  item_economy: DIAMOND
+  item_currency: DIAMOND
   name: "Diamond"
   text: "&b%price% diamonds"
   permission: ""
@@ -73,7 +99,7 @@ diamond_economy:
 gold_economy:
   enabled: false
   type: item
-  item_economy: GOLD_INGOT
+  item_currency: GOLD_INGOT
   name: "Gold"
   text: "&e%price% golds"
   permission: "deluxeauctions.vip"

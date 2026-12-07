@@ -13,6 +13,7 @@ import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Player;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.inventory.ItemFlag;
+import java.util.Collections;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 
@@ -55,7 +56,7 @@ public class DurationMenu implements MenuManager {
 
             int time = durationSection.getInt("duration", 86400);
             PlaceholderUtil placeholderUtil = new PlaceholderUtil()
-                    .addPlaceholder("%duration_fee%", this.playerAuction.getCreateEconomy().getText().replace("%price%", DeluxeAuctions.getInstance().numberFormat.format(AuctionHook.calculateDurationFee(time))));
+                    .addPlaceholder("%duration_fee%", this.playerAuction.getCreateEconomy().getText().replace("%price%", DeluxeAuctions.getInstance().numberFormat.format(AuctionHook.calculateDurationFee(time, this.playerAuction.getCreateEconomy(), this.playerAuction.getCreatePrice()))));
 
             ItemStack itemStack = Utils.createItemFromSection(durationSection, placeholderUtil);
             if (itemStack == null)
@@ -77,7 +78,7 @@ public class DurationMenu implements MenuManager {
                 if (meta == null)
                     return;
 
-                meta.addItemFlags(ItemFlag.values());
+                Utils.addItemFlags(meta, Collections.singletonList("ALL"));
                 itemStack.setItemMeta(meta);
 
                 this.gui.setItem(slot, ClickableItem.empty(itemStack));

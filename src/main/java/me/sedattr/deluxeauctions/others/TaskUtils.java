@@ -3,6 +3,7 @@ package me.sedattr.deluxeauctions.others;
 import me.sedattr.deluxeauctions.DeluxeAuctions;
 import me.sedattr.deluxeauctions.inventoryapi.HInventory;
 import me.sedattr.deluxeauctions.inventoryapi.inventory.InventoryAPI;
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.scheduler.BukkitRunnable;
 
@@ -29,6 +30,36 @@ public final class TaskUtils {
                 }
             }.runTask(DeluxeAuctions.getInstance());
         }
+    }
+
+    // Entity-bound tasks (inventory, commands, item changes): on Folia they must run on the region thread that owns the player.
+    public static void run(Player player, Runnable runnable) {
+        if (isFolia)
+            player.getScheduler().run(DeluxeAuctions.getInstance(), task -> runnable.run(), null);
+        else
+            run(runnable);
+    }
+
+    public static void runLater(Player player, Runnable runnable, long delayTicks) {
+        if (isFolia)
+            player.getScheduler().runDelayed(DeluxeAuctions.getInstance(), task -> runnable.run(), null, Math.max(1L, delayTicks));
+        else
+            runLater(runnable, delayTicks);
+    }
+
+    public static void closeInventory(Player player) {
+        if (isFolia)
+            run(player, player::closeInventory);
+        else
+            player.closeInventory();
+    }
+
+    // Console commands must run on the global region thread on Folia.
+    public static void dispatchConsoleCommand(String command) {
+        if (isFolia)
+            run(() -> Bukkit.dispatchCommand(Bukkit.getConsoleSender(), command));
+        else
+            Bukkit.dispatchCommand(Bukkit.getConsoleSender(), command);
     }
 
     public static void runAsync(Runnable runnable) {
@@ -85,7 +116,8 @@ public final class TaskUtils {
 
     public static void runTimerAsync(Player player, String id, Runnable runnable, long delayTicks, long periodTicks) {
         if (isFolia) {
-            DeluxeAuctions.getInstance().getServer().getAsyncScheduler().runAtFixedRate(DeluxeAuctions.getInstance(), task -> {
+            // Menu updates touch the player's inventory, so they run on the player's region thread.
+            player.getScheduler().runAtFixedRate(DeluxeAuctions.getInstance(), task -> {
                 HInventory inventory = InventoryAPI.getInventory(player);
                 if (inventory == null) {
                     cancelTask(task);
@@ -104,7 +136,7 @@ public final class TaskUtils {
                 }
 
                 runnable.run();
-            }, delayTicks * 50, periodTicks * 50, java.util.concurrent.TimeUnit.MILLISECONDS);
+            }, null, Math.max(1L, delayTicks), Math.max(1L, periodTicks));
         } else {
             new BukkitRunnable() {
                 @Override

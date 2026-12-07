@@ -24,8 +24,9 @@ collect their winnings or expired listings.
 
 ## Requirements
 
-- Spigot / Paper / Folia (built against API 1.13)
-- Java 8 or newer
+- Spigot / Paper / Folia, Minecraft 1.8 up to 26.x (`api-version: 1.13` in the plugin.yml)
+- Java 17 or newer. The plugin is compiled for Java 17, so legacy Minecraft servers must also run on Java 17+.
+- Optional: Paper for the native input dialog (1.21.6+) and clickable broadcast messages
 - Optional integrations (soft dependencies): Vault, CoinsEngine,
   HeadDatabase, RoyaleEconomy, PlaceholderAPI, PlayerPoints, TokenManager,
   Lands, UltraEconomy, LiteBans, AdvancedBan, EcoItems, eco, libreforge,

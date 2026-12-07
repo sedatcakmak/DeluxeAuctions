@@ -25,6 +25,16 @@ public class SQLiteDatabase implements DatabaseManager {
     private String items;
     private String stats;
 
+    // Read by name: the column is appended by a migration, so its position depends on the
+    // table's history. Rows written before it existed (or by an older build) read as 0.
+    private static long readDuration(ResultSet set) {
+        try {
+            return set.getLong("duration");
+        } catch (SQLException ignored) {
+            return 0L;
+        }
+    }
+
     private void load(ResultSet set) throws SQLException {
         long endTime = set.getLong(7);
         String auctionUUID = set.getString(1);
@@ -48,8 +58,10 @@ public class SQLiteDatabase implements DatabaseManager {
         AuctionType type = AuctionType.valueOf(set.getString(8));
         boolean isClaimed = set.getBoolean(9);
         String economy = set.getString(10);
+        long duration = readDuration(set);
 
         Auction auction = new Auction(uuid, owner, displayName, item, price, type, economy, endTime, isClaimed);
+        auction.setAuctionDuration(duration);
         if (auction.getAuctionCategory().isEmpty()) {
             AuctionCache.removeUpdatingAuction(uuid);
             return;
@@ -100,7 +112,9 @@ public class SQLiteDatabase implements DatabaseManager {
             if (isConnected())
                 this.connection.close();
         } catch (SQLException e) {
-            throw new RuntimeException(e);
+            // Never throw out of shutdown: it runs inside onDisable and would abort the
+            // rest of the disable sequence.
+            Logger.sendConsoleMessage("Error while closing database connection: " + e.getMessage(), Logger.LogLevel.ERROR);
         }
     }
 
@@ -137,7 +151,7 @@ public class SQLiteDatabase implements DatabaseManager {
             return;
         }
 
-        String prefix = DeluxeAuctions.getInstance().configFile.getString("database.table_prefix", "");
+        String prefix = DeluxeAuctions.getInstance().databaseConfig.getString("database.table_prefix", "");
         this.auctions = prefix + "auctions";
         this.stats = prefix + "stats";
         this.items = prefix + "items";
@@ -153,7 +167,8 @@ public class SQLiteDatabase implements DatabaseManager {
                         "end_time INT(11), " +
                         "type TEXT, " +
                         "claimed BOOL, " +
-                        "economy TEXT);");
+                        "economy TEXT, " +
+                        "duration BIGINT DEFAULT 0);");
 
                 PreparedStatement statement2 = this.connection.prepareStatement("CREATE TABLE IF NOT EXISTS " + this.items + " (" +
                         "uuid VARCHAR(36) PRIMARY KEY, " +
@@ -185,7 +200,7 @@ public class SQLiteDatabase implements DatabaseManager {
 
             boolean columnExists = false;
             while (resultSet.next()) {
-                String columnName = resultSet.getString("name"); // SQLite'de sütun adı "name" olarak geçiyor
+                String columnName = resultSet.getString("name"); // In SQLite the column name is "name"
                 if ("economy".equalsIgnoreCase(columnName)) {
                     columnExists = true;
                     break;
@@ -201,6 +216,30 @@ public class SQLiteDatabase implements DatabaseManager {
                 }
             }
 
+        } catch (SQLException e) {
+            e.printStackTrace();
+        }
+
+        // Listing duration, used to relist an expired auction for the same length of time.
+        try {
+            Connection connection = getConnection();
+            if (connection != null) {
+                boolean durationExists = false;
+                try (PreparedStatement checkColumn = connection.prepareStatement("PRAGMA table_info(" + this.auctions + ");");
+                     ResultSet resultSet = checkColumn.executeQuery()) {
+                    while (resultSet.next())
+                        if ("duration".equalsIgnoreCase(resultSet.getString("name"))) {
+                            durationExists = true;
+                            break;
+                        }
+                }
+
+                if (!durationExists)
+                    try (PreparedStatement addColumn = connection.prepareStatement("ALTER TABLE " + this.auctions + " ADD COLUMN duration BIGINT DEFAULT 0;")) {
+                        addColumn.executeUpdate();
+                        DeluxeAuctions.getInstance().dataHandler.debug("Column 'duration' has been added to " + this.auctions + " table.");
+                    }
+            }
         } catch (SQLException e) {
             e.printStackTrace();
         }
@@ -268,12 +307,17 @@ public class SQLiteDatabase implements DatabaseManager {
                     if (DeluxeAuctions.getInstance().disabled)
                         return;
 
-                    load(set);
+                    try {
+                        load(set);
+                    } catch (Exception e) {
+                        Logger.sendConsoleMessage("An auction could not be loaded and was skipped: " + e, Logger.LogLevel.ERROR);
+                    }
                 }
 
                 DeluxeAuctions.getInstance().loaded = true;
                 Logger.sendConsoleMessage("&f" + set.getRow() + " %level_color%auctions loaded in &f" + (System.currentTimeMillis()-time) + " ms%level_color%!", Logger.LogLevel.INFO);
-            } catch (SQLException x) {
+            } catch (Exception x) {
+                Logger.sendConsoleMessage("Auctions could not be loaded from the database, so the plugin stays locked! Check your database settings.", Logger.LogLevel.ERROR);
                 x.printStackTrace();
             }
         });
@@ -367,20 +411,44 @@ public class SQLiteDatabase implements DatabaseManager {
     }
 
     public void saveAuctions() {
-        String sql = "REPLACE INTO " + this.auctions + " (uuid, owner, display_name, item, bids, price, end_time, type, claimed, economy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+        String sql = "REPLACE INTO " + this.auctions + " (uuid, owner, display_name, item, bids, price, end_time, type, claimed, economy, duration) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
         runTask(() -> {
-            try (PreparedStatement statement = getConnection().prepareStatement(sql)) {
-                int i = 0;
-                long time = System.currentTimeMillis();
+            Connection connection = getConnection();
+            if (connection == null)
+                return;
+
+            // Wrap the bulk save in a single transaction + commit only on shutdown, where it
+            // runs on the main thread: one commit instead of one fsync-per-row makes the
+            // shutdown flush dramatically shorter. During normal async runtime saves we stay
+            // on autocommit so a background thread never flips the shared connection's mode.
+            boolean transactional = DeluxeAuctions.getInstance().disabled;
+            boolean previousAutoCommit = true;
+
+            long time = System.currentTimeMillis();
+            int saved = 0;
+            int skipped = 0;
+            int batched = 0;
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                if (transactional) {
+                    previousAutoCommit = connection.getAutoCommit();
+                    connection.setAutoCommit(false);
+                }
+
                 for (Auction auction : AuctionCache.getAuctions().values()) {
+                    String base64 = Utils.itemToBase64(auction.getAuctionItem());
+                    // Skip auctions whose item cannot be serialized (nested container/bundle
+                    // bombs) or is too large to ever load back: writing it would replace the
+                    // last good row with empty data, so leave the stored row untouched.
+                    if (auction.getAuctionItem() != null && (base64.isEmpty() || base64.length() > 1_398_102)) {
+                        skipped++;
+                        continue;
+                    }
+
                     StringBuilder playerBids = new StringBuilder();
                     List<PlayerBid> bids = auction.getAuctionBids().getPlayerBids();
                     if (!bids.isEmpty()) {
-                        for (PlayerBid bid : bids) {
-                            String string = bid.toString();
-
-                            playerBids.append(",,").append(string);
-                        }
+                        for (PlayerBid bid : bids)
+                            playerBids.append(",,").append(bid.toString());
 
                         playerBids.delete(0, 2);
                     }
@@ -388,28 +456,50 @@ public class SQLiteDatabase implements DatabaseManager {
                     statement.setString(1, auction.getAuctionUUID().toString());
                     statement.setString(2, auction.getAuctionOwner().toString());
                     statement.setString(3, auction.getAuctionOwnerDisplayName());
-                    statement.setString(4, Utils.itemToBase64(auction.getAuctionItem()));
+                    statement.setString(4, base64);
                     statement.setString(5, playerBids.toString());
                     statement.setDouble(6, auction.getAuctionPrice());
                     statement.setLong(7, auction.getAuctionEndTime());
                     statement.setString(8, auction.getAuctionType().name());
                     statement.setBoolean(9, auction.isSellerClaimed());
-                    statement.setString(10, auction.getEconomy().getKey());
+                    statement.setString(10, auction.getEconomyKey());
+                    statement.setLong(11, auction.getAuctionDuration());
 
-                    statement.execute();
-                    i++;
+                    statement.addBatch();
+                    saved++;
+                    if (++batched >= 1000) {
+                        statement.executeBatch();
+                        batched = 0;
+                    }
                 }
 
-                Logger.sendConsoleMessage("&f" + i + " %level_color%auctions saved in &f" + (System.currentTimeMillis()-time) + " ms%level_color%!", Logger.LogLevel.INFO);
+                if (batched > 0)
+                    statement.executeBatch();
+                if (transactional)
+                    connection.commit();
+
+                Logger.sendConsoleMessage("&f" + saved + " %level_color%auctions saved in &f" + (System.currentTimeMillis()-time) + " ms%level_color%!"
+                        + (skipped > 0 ? " &7(" + skipped + " skipped)" : ""), Logger.LogLevel.INFO);
                 DeluxeAuctions.getInstance().converting = false;
             } catch (SQLException x) {
+                if (transactional)
+                    try {
+                        connection.rollback();
+                    } catch (SQLException ignored) {
+                    }
                 handleSQLException(x, this::saveAuctions);
+            } finally {
+                if (transactional)
+                    try {
+                        connection.setAutoCommit(previousAutoCommit);
+                    } catch (SQLException ignored) {
+                    }
             }
         });
     }
 
     public void saveAuction(Auction auction) {
-        String sql = "REPLACE INTO " + this.auctions + " (uuid, owner, display_name, item, bids, price, end_time, type, claimed, economy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+        String sql = "REPLACE INTO " + this.auctions + " (uuid, owner, display_name, item, bids, price, end_time, type, claimed, economy, duration) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
         runTask(() -> {
             StringBuilder playerBids = new StringBuilder();
             List<PlayerBid> bids = auction.getAuctionBids().getPlayerBids();
@@ -423,17 +513,25 @@ public class SQLiteDatabase implements DatabaseManager {
                 playerBids.delete(0, 2);
             }
 
+            String base64 = Utils.itemToBase64(auction.getAuctionItem());
+            if (auction.getAuctionItem() != null && (base64.isEmpty() || base64.length() > 1_398_102)) {
+                Logger.sendConsoleMessage("Skipped saving unserializable auction &f" + auction.getAuctionUUID(), Logger.LogLevel.WARN);
+                AuctionCache.removeUpdatingAuction(auction.getAuctionUUID());
+                return;
+            }
+
             try (PreparedStatement statement = getConnection().prepareStatement(sql)) {
                 statement.setString(1, auction.getAuctionUUID().toString());
                 statement.setString(2, auction.getAuctionOwner().toString());
                 statement.setString(3, auction.getAuctionOwnerDisplayName());
-                statement.setString(4, Utils.itemToBase64(auction.getAuctionItem()));
+                statement.setString(4, base64);
                 statement.setString(5, playerBids.toString());
                 statement.setDouble(6, auction.getAuctionPrice());
                 statement.setLong(7, auction.getAuctionEndTime());
                 statement.setString(8, auction.getAuctionType().name());
                 statement.setBoolean(9, auction.isSellerClaimed());
-                statement.setString(10, auction.getEconomy().getKey());
+                statement.setString(10, auction.getEconomyKey());
+                statement.setLong(11, auction.getAuctionDuration());
 
                 statement.execute();
 
@@ -489,6 +587,44 @@ public class SQLiteDatabase implements DatabaseManager {
                 statement.execute();
             } catch (SQLException x) {
                 handleSQLException(x, () -> saveStats(stats));
+            }
+        });
+    }
+
+    public PlayerStats loadStatsSync(UUID uuid) {
+        String sql = "SELECT * FROM " + this.stats + " WHERE uuid = ?";
+        try (PreparedStatement statement = getConnection().prepareStatement(sql)) {
+            statement.setString(1, uuid.toString());
+            ResultSet stat = statement.executeQuery();
+            if (!stat.next())
+                return null;
+
+            PlayerStats data = new PlayerStats(uuid);
+            data.setWonAuctions(stat.getInt(2));
+            data.setLostAuctions(stat.getInt(3));
+            data.setTotalBids(stat.getInt(4));
+            data.setHighestBid(stat.getDouble(5));
+            data.setSpentMoney(stat.getDouble(6));
+            data.setCreatedAuctions(stat.getInt(7));
+            data.setExpiredAuctions(stat.getInt(8));
+            data.setSoldAuctions(stat.getInt(9));
+            data.setEarnedMoney(stat.getDouble(10));
+            data.setTotalFees(stat.getDouble(11));
+            return data;
+        } catch (Exception x) {
+            x.printStackTrace();
+            return null;
+        }
+    }
+
+    public void deleteStats(UUID uuid) {
+        String sql = "DELETE FROM " + this.stats + " WHERE uuid = ?";
+        runTask(() -> {
+            try (PreparedStatement statement = getConnection().prepareStatement(sql)) {
+                statement.setString(1, uuid.toString());
+                statement.execute();
+            } catch (SQLException x) {
+                handleSQLException(x, () -> deleteStats(uuid));
             }
         });
     }

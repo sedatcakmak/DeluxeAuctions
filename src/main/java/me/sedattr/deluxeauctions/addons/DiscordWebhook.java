@@ -1,5 +1,6 @@
 package me.sedattr.deluxeauctions.addons;
 
+import com.google.gson.JsonObject;
 import me.sedattr.deluxeauctions.DeluxeAuctions;
 import me.sedattr.deluxeauctions.others.Logger;
 import me.sedattr.deluxeauctions.others.PlaceholderUtil;
@@ -51,16 +52,19 @@ public class DiscordWebhook {
                 connection.setRequestProperty("User-Agent", "DeluxeAuctions-DiscordWebhook");
                 connection.setDoOutput(true);
                 try (final OutputStream outputStream = connection.getOutputStream()) {
-                    String preparedCommand = content.replaceAll("\\\\", "");
+                    // Minecraft color codes are meaningless on Discord, and the JSON must be escaped (quotes, new lines).
+                    String preparedCommand = Utils.strip(content).replaceAll("\\\\", "");
                     if (preparedCommand.endsWith(" *"))
                         preparedCommand = preparedCommand.substring(0, preparedCommand.length() - 2) + "*";
 
-                    outputStream.write(("{\"content\":\"" + preparedCommand + "\"}").getBytes(StandardCharsets.UTF_8));
+                    JsonObject body = new JsonObject();
+                    body.addProperty("content", preparedCommand);
+                    outputStream.write(body.toString().getBytes(StandardCharsets.UTF_8));
                 }
 
                 connection.getInputStream();
             } catch (final IOException e) {
-                if (e.getMessage().contains("Server returned HTTP response code: 429"))
+                if (e.getMessage() != null && e.getMessage().contains("Server returned HTTP response code: 429"))
                     return;
 
                 Logger.sendConsoleMessage("There is a problem in Discord Webhook!", Logger.LogLevel.ERROR);

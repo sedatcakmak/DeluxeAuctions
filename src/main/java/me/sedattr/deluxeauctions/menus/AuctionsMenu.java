@@ -86,7 +86,7 @@ public class AuctionsMenu implements MenuManager {
 
             loadItems();
 
-            TaskUtils.run(() -> {
+            TaskUtils.run(this.player, () -> {
                 this.gui.open(this.player);
                 updateItems();
             });
@@ -94,7 +94,11 @@ public class AuctionsMenu implements MenuManager {
     }
 
     private void updateTotalPage() {
-        this.filteredAuctions = AuctionCache.getFilteredAuctions(this.playerAuction.getAuctionType(), this.playerAuction.getRarityType(), this.playerAuction.getCategory(), this.playerAuction.getSearch());
+        // Drop a currency filter that points to a now-disabled economy
+        if (!this.playerAuction.getEconomyFilter().equals("all") && !DeluxeAuctions.getInstance().economies.containsKey(this.playerAuction.getEconomyFilter()))
+            this.playerAuction.setEconomyFilter("all");
+
+        this.filteredAuctions = AuctionCache.getFilteredAuctions(this.playerAuction.getAuctionType(), this.playerAuction.getRarityType(), this.playerAuction.getCategory(), this.playerAuction.getSearch(), this.playerAuction.getEconomyFilter());
         this.currentAuctions = AuctionCache.getOnGoingAuctions(this.filteredAuctions, this.playerAuction.getSortType(), this.playerAuction.getPage(), this.slots.size());
 
         int auctionAmount = this.filteredAuctions.size();
@@ -302,12 +306,18 @@ public class AuctionsMenu implements MenuManager {
         this.playerAuction.setAuctionType(DeluxeAuctions.getInstance().auctionType);
         this.playerAuction.setSortType(DeluxeAuctions.getInstance().sortType);
         this.playerAuction.setRarityType(DeluxeAuctions.getInstance().rarityType);
+        this.playerAuction.setEconomyFilter("all");
 
         open(this.playerAuction.getCategory().getName(), 1);
     }
 
+    // Resource pack themed menus drop decorative glass fillers
+    private boolean isPackApplied() {
+        return DeluxeAuctions.getInstance().menuHandler.isPackApplied(this.player, this.section.getName());
+    }
+
     private void handleEmptyResetSlot(int slot) {
-        if (this.section.getIntegerList("glass").contains(slot))
+        if (!isPackApplied() && this.section.getIntegerList("glass").contains(slot))
             gui.setItem(slot, ClickableItem.empty(this.playerAuction.getCategory().getGlass()));
         else
             gui.setItem(slot, null);
@@ -316,7 +326,8 @@ public class AuctionsMenu implements MenuManager {
     private boolean hasResetSettings() {
         return !this.playerAuction.getSearch().isEmpty() ||
                 !this.playerAuction.getAuctionType().equals(DeluxeAuctions.getInstance().auctionType) ||
-                !this.playerAuction.getSortType().equals(DeluxeAuctions.getInstance().sortType);
+                !this.playerAuction.getSortType().equals(DeluxeAuctions.getInstance().sortType) ||
+                !this.playerAuction.getEconomyFilter().equals("all");
     }
 
     private void loadSearchItem() {
@@ -499,11 +510,33 @@ public class AuctionsMenu implements MenuManager {
         if (filterItem == null)
             return;
 
+        boolean economyFilterAvailable = isEconomyFilterAvailable();
+
         List<String> lore = this.section.getStringList("auction_filter.lore." + this.playerAuction.getAuctionType().name().toLowerCase(Locale.ENGLISH));
         List<String> newLore = new ArrayList<>();
-        if (!lore.isEmpty())
-            for (String line : lore)
-                newLore.add(Utils.colorize(line));
+        for (String line : lore) {
+            // %economy_filter_list% expands to one line per currency (skipped entirely when unavailable)
+            if (line.contains("%economy_filter_list%")) {
+                if (!economyFilterAvailable)
+                    continue;
+
+                for (String option : getEconomyFilterOptions()) {
+                    String state = option.equals(this.playerAuction.getEconomyFilter()) ? "selected" : "not_selected";
+                    String format = this.section.getString("auction_filter.currency_filter." + state);
+                    if (format == null)
+                        continue;
+
+                    newLore.add(Utils.colorize(format.replace("%economy_name%", economyFilterName(option))));
+                }
+                continue;
+            }
+
+            // Currency-tagged lines vanish entirely when the sub-filter isn't available
+            if (!economyFilterAvailable && line.contains("%economy_filter%"))
+                continue;
+
+            newLore.add(Utils.colorize(line.replace("%economy_filter%", economyFilterName(this.playerAuction.getEconomyFilter()))));
+        }
 
         Utils.changeLore(filterItem, newLore, null);
         int slot = this.section.getInt("auction_filter.slot");
@@ -511,12 +544,34 @@ public class AuctionsMenu implements MenuManager {
             ClickType clickType = event.getClick();
             Utils.playSound(player, "filter_item_click");
 
+            // Shift-click cycles the currency sub-filter; reserved only when more than one currency is enabled
+            if (economyFilterAvailable && (clickType.equals(ClickType.SHIFT_LEFT) || clickType.equals(ClickType.SHIFT_RIGHT))) {
+                List<String> options = getEconomyFilterOptions();
+                int index = options.indexOf(this.playerAuction.getEconomyFilter());
+                if (index < 0)
+                    index = 0;
+
+                if (clickType.equals(ClickType.SHIFT_RIGHT)) {
+                    index--;
+                    if (index < 0)
+                        index = options.size()-1;
+                } else {
+                    index++;
+                    if (index >= options.size())
+                        index = 0;
+                }
+
+                this.playerAuction.setEconomyFilter(options.get(index));
+                open(this.playerAuction.getCategory().getName(), Math.min(this.playerAuction.getPage(), this.totalPage));
+                return;
+            }
+
             List<String> types = this.section.getStringList("auction_filter.types");
             int currentType = !types.isEmpty() && types.contains(this.playerAuction.getAuctionType().name()) ? types.indexOf(this.playerAuction.getAuctionType().name()) : 0;
 
-            // backwards
+            // backwards (plain right click only; shift is reserved for the currency sub-filter)
             if (!types.isEmpty()) {
-                if (clickType.equals(ClickType.RIGHT) || clickType.equals(ClickType.SHIFT_RIGHT)) {
+                if (clickType.equals(ClickType.RIGHT)) {
                     currentType--;
                     if (currentType < 0)
                         currentType = types.size()-1;
@@ -533,6 +588,37 @@ public class AuctionsMenu implements MenuManager {
 
             open(this.playerAuction.getCategory().getName(), Math.min(this.playerAuction.getPage(), this.totalPage));
         }));
+    }
+
+    // Currency sub-filter is only meaningful when at least two currencies are enabled
+    private boolean isEconomyFilterAvailable() {
+        return this.section.getBoolean("auction_filter.currency_filter.enabled", true)
+                && DeluxeAuctions.getInstance().economies.size() >= 2;
+    }
+
+    // "all" + each enabled economy key, ordered by economy.yml slot for a stable cycle
+    private List<String> getEconomyFilterOptions() {
+        List<Economy> economies = new ArrayList<>(DeluxeAuctions.getInstance().economies.values());
+        economies.sort(Comparator.comparingInt(Economy::getSlot));
+
+        List<String> options = new ArrayList<>(economies.size() + 1);
+        options.add("all");
+        for (Economy economy : economies)
+            options.add(economy.getKey());
+
+        return options;
+    }
+
+    private String economyFilterName(String key) {
+        if (key == null || key.equals("all"))
+            return this.section.getString("auction_filter.currency_filter.all_name", "&aAll");
+
+        Economy economy = DeluxeAuctions.getInstance().economies.get(key);
+        if (economy == null)
+            return key;
+
+        String filterName = economy.getFilterName();
+        return (filterName != null && !filterName.isEmpty()) ? filterName : economy.getName();
     }
 
     private void updateItems() {
@@ -588,7 +674,7 @@ public class AuctionsMenu implements MenuManager {
         int previousSlot = categoriesSection.getInt("previous_page.slot");
 
         String fillType =  categoriesSection.getString("pagination.fill_type", "all_glass");
-        if (fillType.endsWith("glass")) {
+        if (fillType.endsWith("glass") && !isPackApplied()) {
             this.gui.setItem(previousSlot, ClickableItem.empty(this.playerAuction.getCategory().getGlass()));
             this.gui.setItem(nextSlot, ClickableItem.empty(this.playerAuction.getCategory().getGlass()));
 
@@ -625,7 +711,7 @@ public class AuctionsMenu implements MenuManager {
                 loadPaginationCategories(categoriesSection);
             }));
         } else if (addPageSlots) {
-            Category currentCategory = categories.getFirst();
+            Category currentCategory = categories.get(0);
             loadCategory(currentCategory, previousSlot);
 
             categories.remove(currentCategory);
@@ -718,14 +804,23 @@ public class AuctionsMenu implements MenuManager {
             type = "no_permission";
 
         List<String> lore = DeluxeAuctions.getInstance().messagesFile.getStringList("lores.category_items." + type);
-        List<String> newLore = new ArrayList<>();
+        List<String> newLore = new ArrayList<>(lore.size());
+
+        // Counting a category means one full pass over the auction cache, and this method runs
+        // for every category on every open. It used to run once per description line on top of
+        // that, and materialised the whole match list just to read its size.
+        String categoryItemAmount = null;
+
         for (String line : lore) {
             if (line.contains("%category_description%")) {
-                List<String> description = auctionCategory.getDescription();
-                if (!description.isEmpty()) {
-                    for (String desc : description)
-                        newLore.add(Utils.colorize(desc
-                                .replace("%category_item_amount%", String.valueOf(AuctionCache.getFilteredAuctions(this.playerAuction.getAuctionType(), this.playerAuction.getRarityType(), auctionCategory, this.playerAuction.getSearch()).size()))));
+                for (String desc : auctionCategory.getDescription()) {
+                    if (desc.contains("%category_item_amount%")) {
+                        if (categoryItemAmount == null)
+                            categoryItemAmount = String.valueOf(AuctionCache.countFilteredAuctions(this.playerAuction.getAuctionType(), this.playerAuction.getRarityType(), auctionCategory, this.playerAuction.getSearch(), this.playerAuction.getEconomyFilter()));
+
+                        newLore.add(Utils.colorize(desc.replace("%category_item_amount%", categoryItemAmount)));
+                    } else
+                        newLore.add(Utils.colorize(desc));
                 }
 
                 continue;

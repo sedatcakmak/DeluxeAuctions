@@ -1,0 +1,12 @@
+# PLUGIN DATABASE
+# Database settings moved here from config.yml.
+# Migration: if this file is missing but config.yml still has a "database" section,
+# it is moved here automatically on startup (config.yml is backed up to backups/).
+database:
+  type: "sqlite" # Database Types: mysql, sqlite.
+  table_prefix: "da_"
+  mysql_settings: # FOR MYSQL DATABASE
+    link: "com.mysql.jdbc.Driver" # MySQL: com.mysql.cj.jdbc.Driver | MariaDB: org.mariadb.jdbc.Driver (the other common drivers are tried automatically if this one is not found)
+    url: "jdbc:mysql://localhost:1907/Auction" # jdbc:mysql://host:port/database
+    user: "SedatTR" # MySQL Username
+    password: "DeluxeAuctions" # MySQL Password

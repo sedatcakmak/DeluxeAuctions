@@ -28,6 +28,7 @@ public class PlayerPreferences {
     private AuctionType auctionType = DeluxeAuctions.getInstance().auctionType;
     private SortType sortType = DeluxeAuctions.getInstance().sortType;
     private String rarityType = DeluxeAuctions.getInstance().rarityType;
+    private String economyFilter = "all";
     private String search = "";
     private Category category = CategoryCache.getCategories().get(DeluxeAuctions.getInstance().category);
     private int page = 1;
@@ -75,7 +76,7 @@ public class PlayerPreferences {
             if (slotItem != null && slotItem.getType() != Material.AIR) {
                 ItemStack clone = slotItem.clone();
                 player.getInventory().setItem(slot, null);
-                TaskUtils.run(player::updateInventory);
+                TaskUtils.run(player, player::updateInventory);
 
                 PlayerCache.setItem(this.player, clone);
                 DeluxeAuctions.getInstance().databaseManager.saveItem(this.player, clone);

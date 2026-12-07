@@ -46,10 +46,24 @@ settings:
   default_filter_type: "ALL" # Default filter that is selected when opening /ah menu
   purge_auctions: 60 # DAYS. Auctions older than this day will be automatically deleted. Recommended to keep the database clean.
   bid_formula: "%highest_bid% + %highest_bid% / 10" # You can set the minimum amount more than the previous bid for a new bid.
+  # Round all fees (commission + duration) to whole numbers, with a minimum of 1 (never 0).
+  # Global default; each economy in economy.yml can override this with its own round_duration_pricing.
+  round_duration_pricing: false
   duration_fee: # Duration fee can be customizable
     enabled: true
     minimum_fee: 50 # Duration fee can't be lower than this setting
-    formula: "%hours% * 50" # Current Placeholders: %hours%
+    formula: "%hours% * 50" # Placeholders: %weeks% %days% %hours% %minutes% %seconds%
+    # Cap the duration (listing) fee at a percentage of the auction price (0 = no cap).
+    # Global here, or per-currency under economy_formulas. Example: 25 = max 1/4 of price.
+    max_price_percent: 0
+    # Per-currency duration fee override. Listed economies use their own formula;
+    # others use the formula above. Value = a formula String, or a section with
+    # its own formula + minimum_fee (+ optional max_price_percent).
+    # economy_formulas:
+    #   pr_economy:
+    #     formula: "%hours% * 5 / 336" # 336 hours (2 weeks) = 5; shorter is proportionally cheaper
+    #     minimum_fee: 0.0
+    #     max_price_percent: 25 # listing fee never exceeds 25% (1/4) of the price
   auction_flags: # Auctions' example items will have these flags
     - HIDE_ATTRIBUTES
   anti_lag: # With this system, you can prevent dupe problems a bit.
@@ -119,6 +133,11 @@ bin_auction:
     0: 1
     500000: 2.5
     1000000: 5
+  # Per-currency fee override (PERCENT). Listed economies use their own rate
+  # instead of price_fees above. A single number = flat percent; you may also
+  # use a price-range section just like price_fees.
+  # economy_fees:
+  #   pr_economy: 10.0
 
 # NORMAL AUCTION SETTINGS
 normal_auction:
@@ -129,6 +148,9 @@ normal_auction:
   # 0 and higher: 1%
   price_fees: # PERCENT.
     0: 1
+  # Per-currency fee override (PERCENT). See bin_auction.economy_fees above.
+  # economy_fees:
+  #   pr_economy: 10.0
 
 # AUCTION LIMITS
 player_limits:
@@ -154,18 +176,14 @@ player_limits:
       - deluxeauctions.mvip:100000000
 
 # PLUGIN DATABASE
-database:
-  type: "sqlite" # Database Types: mysql, sqlite.
-  table_prefix: "da_"
-  mysql_settings: # FOR MYSQL DATABASE
-    link: "com.mysql.jdbc.Driver" # new version: com.mysql.cj.jdbc.Driver
-    url: "jdbc:mysql://localhost:1907/Auction" # jdbc:mysql://host:port/database
-    user: "SedatTR" # MySQL Username
-    password: "DeluxeAuctions" # MySQL Password
+# Database settings now live in database.yml.
+# An old "database" section here is moved to database.yml automatically on startup.
 
 # PLUGIN ADDONS
 addons:
   discord: # Enable this to use the discord webhook system for sending useful messages.
+    # Minecraft color codes (&6, #ffffff) are removed from the webhook messages automatically.
+    # Placeholders: %player_name% %player_displayname% %item_name% %auction_type% %auction_price% %bid_price% %seller_name% %buyer_name% (not every placeholder exists in every message)
     enabled: false
     webhook_url: ""
     create_auction:
@@ -288,6 +306,7 @@ permissions:
     lock: "auctionadmin.lock"
     menu: "auctionadmin.menu"
     reload: "auctionadmin.reload"
+    transfer: "auctionadmin.transfer"
 
 # PLUGIN COMMAND ARGS
 commands:
@@ -295,6 +314,8 @@ commands:
     - search
   convert:
     - convert
+  transfer:
+    - transfer
   cancel:
     - cancel
   lock:
@@ -409,6 +430,8 @@ pack-check:
       to-name: ""
     manage_auctions:
       to-name: ""
+    relist_auctions:
+      to-name: ""
     view_bids:
       to-name: ""
     economy_menu:
@@ -423,4 +446,4 @@ pack-check:
       to-name: ""
 
 # DON'T CHANGE THIS MANUALLY
-file_versions: 1.4
+file_versions: 1.6

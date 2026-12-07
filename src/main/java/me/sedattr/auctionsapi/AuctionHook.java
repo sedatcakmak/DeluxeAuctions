@@ -1,6 +1,5 @@
 package me.sedattr.auctionsapi;
 
-import com.google.common.collect.ImmutableMultimap;
 import me.sedattr.auctionsapi.cache.CategoryCache;
 import me.sedattr.auctionsapi.cache.PlayerCache;
 import me.sedattr.deluxeauctions.DeluxeAuctions;
@@ -40,12 +39,31 @@ public class AuctionHook {
     }
 
     public static double calculatePriceFeePercent(double price, String type) {
-        ConfigurationSection feeSection = DeluxeAuctions.getInstance().configFile.getConfigurationSection(type + "_auction.price_fees");
-        if (feeSection == null)
-            return 0.0;
+        return calculatePriceFeePercent(price, type, null);
+    }
 
+    public static double calculatePriceFeePercent(double price, String type, Economy economy) {
         boolean status = DeluxeAuctions.getInstance().configFile.getBoolean(type + "_auction.fee");
         if (!status)
+            return 0.0;
+
+        // Per-economy fee override: <type>_auction.economy_fees.<economyKey>
+        // Value may be a flat percent (e.g. "pr_economy: 10.0") or a price-range
+        // section using the same format as price_fees. When set, it replaces the
+        // default price_fees table for that currency.
+        if (economy != null && economy.getKey() != null) {
+            String path = type + "_auction.economy_fees." + economy.getKey();
+            if (DeluxeAuctions.getInstance().configFile.isConfigurationSection(path))
+                return calculateFeeFromSection(DeluxeAuctions.getInstance().configFile.getConfigurationSection(path), price);
+            if (DeluxeAuctions.getInstance().configFile.isSet(path))
+                return Math.max(DeluxeAuctions.getInstance().configFile.getDouble(path), 0.0);
+        }
+
+        return calculateFeeFromSection(DeluxeAuctions.getInstance().configFile.getConfigurationSection(type + "_auction.price_fees"), price);
+    }
+
+    private static double calculateFeeFromSection(ConfigurationSection feeSection, double price) {
+        if (feeSection == null)
             return 0.0;
 
         double currentPrice = 0.0;
@@ -82,7 +100,35 @@ public class AuctionHook {
         new MainMenu(player).open();
     }
 
+    public static double roundFee(double fee) {
+        return roundFee(fee, null);
+    }
+
+    public static double roundFee(double fee, Economy economy) {
+        // Never return a negative or NaN amount (a bad formula could produce one).
+        if (Double.isNaN(fee) || fee <= 0.0)
+            return 0.0;
+        if (Double.isInfinite(fee))
+            return fee;
+
+        boolean round = (economy != null && economy.getRoundDurationPricing() != null)
+                ? economy.getRoundDurationPricing()
+                : DeluxeAuctions.getInstance().configFile.getBoolean("settings.round_duration_pricing", false);
+        if (!round)
+            return fee;
+
+        return Math.max(1, Math.round(fee));
+    }
+
     public static double calculateDurationFee(long time) {
+        return calculateDurationFee(time, null, -1.0);
+    }
+
+    public static double calculateDurationFee(long time, Economy economy) {
+        return calculateDurationFee(time, economy, -1.0);
+    }
+
+    public static double calculateDurationFee(long time, Economy economy, double price) {
         ConfigurationSection durationSection = DeluxeAuctions.getInstance().configFile.getConfigurationSection("settings.duration_fee");
         if (durationSection == null)
             return 0.0;
@@ -92,6 +138,23 @@ public class AuctionHook {
             return 0.0;
 
         String formula = durationSection.getString("formula", "%hours% * 50");
+        double minimumFee = durationSection.getDouble("minimum_fee", 0.0);
+        double maxPricePercent = durationSection.getDouble("max_price_percent", 0.0);
+
+        // Per-economy duration fee override: settings.duration_fee.economy_formulas.<economyKey>
+        // Value may be a formula String, or a section with its own formula + minimum_fee.
+        if (economy != null && economy.getKey() != null) {
+            String base = "settings.duration_fee.economy_formulas." + economy.getKey();
+            if (DeluxeAuctions.getInstance().configFile.isConfigurationSection(base)) {
+                ConfigurationSection ecoSection = DeluxeAuctions.getInstance().configFile.getConfigurationSection(base);
+                formula = ecoSection.getString("formula", formula);
+                minimumFee = ecoSection.getDouble("minimum_fee", minimumFee);
+                maxPricePercent = ecoSection.getDouble("max_price_percent", maxPricePercent);
+            } else if (DeluxeAuctions.getInstance().configFile.isString(base)) {
+                formula = DeluxeAuctions.getInstance().configFile.getString(base, formula);
+            }
+        }
+
         Expression e = new ExpressionBuilder(formula
                 .replace("%weeks%", String.valueOf(time/604800))
                 .replace("%days%", String.valueOf(time/86400))
@@ -99,9 +162,13 @@ public class AuctionHook {
                 .replace("%minutes%", String.valueOf(time/60))
                 .replace("%hours%", String.valueOf(time/3600)))
                 .build();
-        double formulaPrice = e.evaluate();
+        double fee = Math.max(e.evaluate(), minimumFee);
 
-        return Math.max(formulaPrice, durationSection.getDouble("minimum_fee", 0.0));
+        // Cap the duration (listing) fee at a percentage of the auction price.
+        if (maxPricePercent > 0.0 && price > 0.0)
+            fee = Math.min(fee, price / 100.0 * maxPricePercent);
+
+        return roundFee(fee, economy);
     }
 
     public static double getPriceLimit(Player player, String type) {
@@ -225,8 +292,24 @@ public class AuctionHook {
                     .replace("%item_name%", meta.getDisplayName())));
 
         List<String> lore = itemSection.getStringList("lore");
-        List<String> newLore = new ArrayList<>();
-        if (!lore.isEmpty())
+        List<String> newLore = new ArrayList<>(lore.size());
+        if (!lore.isEmpty()) {
+            // Every one of these used to be recomputed per lore line, including two
+            // Bukkit#getOfflinePlayer lookups. This method runs for each visible auction on each
+            // menu refresh -- once per second, per viewer -- so the per-line work multiplied out
+            // into the thousands of redundant calls per tick on a busy server.
+            String economyText = auction.getEconomy().getText();
+            String bidAmount = String.valueOf(auction.getAuctionBids().getPlayerBids().size());
+            String bidderName = highestBid != null ? highestBid.getBidOwnerDisplayName() : "";
+            String bidPrice = economyText.replace("%price%", highestBid != null ? DeluxeAuctions.getInstance().numberFormat.format(highestBid.getBidPrice()) : "");
+            String auctionPrice = economyText.replace("%price%", DeluxeAuctions.getInstance().numberFormat.format(auction.getAuctionPrice()));
+            String auctionType = auction.getAuctionType().name();
+            String auctionTime = DeluxeAuctions.getInstance().timeFormat.formatTime(auction.getAuctionEndTime() - ZonedDateTime.now().toInstant().getEpochSecond(), "auction_times");
+            String sellerDisplayName = auction.getAuctionOwnerDisplayName();
+
+            String sellerName = null;
+            String buyerName = null;
+
             for (String line : lore) {
                 if (line.contains("%item_lore%")) {
                     List<String> itemLore = meta.getLore();
@@ -237,37 +320,34 @@ public class AuctionHook {
                     continue;
                 }
 
-                OfflinePlayer seller = Bukkit.getOfflinePlayer(auction.getAuctionOwner());
-                OfflinePlayer buyer = highestBid != null ? Bukkit.getOfflinePlayer(highestBid.getBidOwner()) : null;
+                // Account names are resolved on first use only: most layouts never ask for them.
+                if (sellerName == null && line.contains("%seller_name%")) {
+                    OfflinePlayer seller = Bukkit.getOfflinePlayer(auction.getAuctionOwner());
+                    sellerName = seller.getName() != null ? seller.getName() : "";
+                }
+                if (buyerName == null && line.contains("%buyer_name%")) {
+                    OfflinePlayer buyer = highestBid != null ? Bukkit.getOfflinePlayer(highestBid.getBidOwner()) : null;
+                    buyerName = (buyer != null && buyer.getName() != null) ? buyer.getName() : "";
+                }
 
                 newLore.add(Utils.colorize(line
-                        .replace("%bid_amount%", String.valueOf(auction.getAuctionBids().getPlayerBids().size()))
-                        .replace("%bid_price%", auction.getEconomy().getText().replace("%price%", highestBid != null ? DeluxeAuctions.getInstance().numberFormat.format(highestBid.getBidPrice()) : ""))
-                        .replace("%bidder_displayname%", highestBid != null ? highestBid.getBidOwnerDisplayName() : "")
-                        .replace("%buyer_displayname%", highestBid != null ? highestBid.getBidOwnerDisplayName() : "")
-                        .replace("%seller_displayname%", auction.getAuctionOwnerDisplayName())
-                        .replace("%seller_name%", seller.getName() != null ? seller.getName() : "")
-                        .replace("%buyer_name%", buyer != null ? (buyer.getName() != null ? buyer.getName() : "") : "")
-                        .replace("%auction_type%", auction.getAuctionType().name())
-                        .replace("%auction_price%", auction.getEconomy().getText().replace("%price%", DeluxeAuctions.getInstance().numberFormat.format(auction.getAuctionPrice())))
-                        .replace("%auction_time%", DeluxeAuctions.getInstance().timeFormat.formatTime(auction.getAuctionEndTime() - ZonedDateTime.now().toInstant().getEpochSecond(), "auction_times"))
+                        .replace("%bid_amount%", bidAmount)
+                        .replace("%bid_price%", bidPrice)
+                        .replace("%bidder_displayname%", bidderName)
+                        .replace("%buyer_displayname%", bidderName)
+                        .replace("%seller_displayname%", sellerDisplayName)
+                        .replace("%seller_name%", sellerName != null ? sellerName : "")
+                        .replace("%buyer_name%", buyerName != null ? buyerName : "")
+                        .replace("%auction_type%", auctionType)
+                        .replace("%auction_price%", auctionPrice)
+                        .replace("%auction_time%", auctionTime)
                 ));
             }
+        }
 
         meta.setLore(newLore);
 
-        List<String> flags = DeluxeAuctions.getInstance().configFile.getStringList("settings.auction_flags");
-        if (!flags.isEmpty()) {
-            if (flags.contains("ALL")) {
-                if (DeluxeAuctions.getInstance().version > 13)
-                    meta.setAttributeModifiers(ImmutableMultimap.of());
-
-                meta.addItemFlags(ItemFlag.values());
-            }
-            else
-                for (String flag : flags)
-                    meta.addItemFlags(ItemFlag.valueOf(flag));
-        }
+        Utils.addItemFlags(meta, DeluxeAuctions.getInstance().configFile.getStringList("settings.auction_flags"));
 
         itemStack.setItemMeta(meta);
         return itemStack;

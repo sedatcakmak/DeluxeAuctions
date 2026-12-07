@@ -46,6 +46,8 @@ public class DeluxeAuctions extends JavaPlugin {
     public YamlConfiguration categoriesFile;
     public YamlConfiguration itemsFile;
     public FileConfiguration configFile;
+    public YamlConfiguration databaseFile;
+    public FileConfiguration databaseConfig;
 
     public DataHandler dataHandler;
     public BlacklistHandler blacklistHandler;
@@ -69,12 +71,14 @@ public class DeluxeAuctions extends JavaPlugin {
     public DiscordWebhook discordWebhook;
 
     public String returnCategory = "";
-    public double fileVersions = 1.4;
+    public double fileVersions = 1.6;
     public int version;
+    public String versionName = "unknown";
     public boolean locked = false;
     public boolean loaded = false;
     public boolean disabled = false;
     public boolean converting = false;
+    public boolean economyRetry = false;
     private Metrics metrics;
 
     public AuctionType auctionType;
@@ -100,7 +104,8 @@ public class DeluxeAuctions extends JavaPlugin {
 
     @Override
     public void onEnable() {
-        this.version = Integer.parseInt(Bukkit.getBukkitVersion().substring(2, 4).replace(".", ""));
+        this.version = VersionHelper.version();
+        this.versionName = Bukkit.getBukkitVersion().split("-")[0];
         instance = this;
 
         saveDefaultConfig();
@@ -136,12 +141,23 @@ public class DeluxeAuctions extends JavaPlugin {
         registerCommandsListeners();
         InventoryAPI.setup(DeluxeAuctions.this);
 
+        // Economy plugins that enable after us (not in our softdepend) are hooked again after the first server tick.
+        if (this.economyRetry)
+            TaskUtils.runLater(() -> {
+                this.economyRetry = false;
+                this.dataHandler.setupEconomy();
+
+                Economy defaultEconomy = this.economies.get(this.configFile.getString("settings.default_economy"));
+                if (defaultEconomy != null)
+                    this.createEconomy = defaultEconomy;
+            }, 1L);
+
         if (this.configFile.getBoolean("settings.anti_lag.server.enabled"))
             TaskUtils.runTimerAsync(new ServerTps(), 100L, 1L);
 
         this.metrics.addCustomChart(new Metrics.SingleLineChart("total_auctions", () -> AuctionCache.getAuctions().size()));
 
-        Logger.sendConsoleMessage("Your server is running on &f1." + this.version + "%level_color%.", Logger.LogLevel.INFO);
+        Logger.sendConsoleMessage("Your server is running on &f" + Bukkit.getBukkitVersion() + "%level_color%.", Logger.LogLevel.INFO);
         Logger.sendConsoleMessage("Plugin is enabled! Plugin Version: &fv" + getDescription().getVersion(), Logger.LogLevel.INFO);
     }
 
@@ -149,15 +165,28 @@ public class DeluxeAuctions extends JavaPlugin {
     public void onDisable() {
         this.disabled = true;
 
-        if (this.loaded) {
-            DeluxeAuctions.getInstance().databaseManager.saveAuctions();
-            DeluxeAuctions.getInstance().databaseManager.shutdown();
+        // Persistence must never abort the disable sequence. A StackOverflowError from a
+        // malformed auction item (container/bundle bomb) used to escape here, leaving the
+        // database connection open and players' inventories locked.
+        try {
+            if (this.loaded) {
+                DeluxeAuctions.getInstance().databaseManager.saveAuctions();
+                DeluxeAuctions.getInstance().databaseManager.shutdown();
+            }
+        } catch (Throwable t) {
+            Logger.sendConsoleMessage("Failed to save data on shutdown: " + t.getClass().getSimpleName() + " - " + t.getMessage(), Logger.LogLevel.ERROR);
         }
-        this.metrics.shutdown();
 
-        for (Player player : Bukkit.getOnlinePlayers())
-            if (InventoryAPI.hasInventory(player))
-                player.closeInventory();
+        try {
+            this.metrics.shutdown();
+        } catch (Throwable ignored) {
+        }
+
+        // Folia closes the inventories itself on shutdown (they cannot be touched from this thread).
+        if (!TaskUtils.isFolia)
+            for (Player player : Bukkit.getOnlinePlayers())
+                if (InventoryAPI.hasInventory(player))
+                    player.closeInventory();
 
         Logger.sendConsoleMessage("Plugin is disabled! &8(&7sedattr was here...&8)", Logger.LogLevel.WARN);
     }
@@ -210,7 +239,7 @@ public class DeluxeAuctions extends JavaPlugin {
         Bukkit.getServer().getOnlinePlayers().forEach(player -> {
             HInventory gui = InventoryAPI.getInventory(player);
             if (gui != null)
-                player.closeInventory();
+                TaskUtils.closeInventory(player);
         });
 
         reloadConfig();

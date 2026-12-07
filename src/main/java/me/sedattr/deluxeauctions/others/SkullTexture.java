@@ -24,7 +24,14 @@ public class SkullTexture {
     private Constructor<?> GAME_PROFILE_CONSTRUCTOR;
     private Constructor<?> PROPERTY_CONSTRUCTOR;
 
-    {
+    private boolean legacyLoaded;
+
+    // Only needed on servers without the Bukkit PlayerProfile API (before 1.18.1).
+    private void loadLegacy() {
+        if (this.legacyLoaded)
+            return;
+        this.legacyLoaded = true;
+
         try {
             final Class<?> gameProfile = Class.forName("com.mojang.authlib.GameProfile");
             final Class<?> property = Class.forName("com.mojang.authlib.properties.Property");
@@ -68,6 +75,8 @@ public class SkullTexture {
     }
 
     public ItemStack getOldSkull(ItemStack item, String texture) {
+        loadLegacy();
+
         final ItemMeta meta = item.getItemMeta();
         try {
             final Object profile = GAME_PROFILE_CONSTRUCTOR.newInstance(UUID.randomUUID(), UUID.randomUUID().toString().substring(17).replace("-", ""));
@@ -104,34 +113,52 @@ public class SkullTexture {
             }
 
             SkullMeta sm = (SkullMeta) item.getItemMeta();
-            sm.setOwner(texture);
+            if (!VersionHelper.isAtLeast(1, 18, 1) || !ProfileSkull.setOwner(sm, texture))
+                sm.setOwner(texture);
 
             item.setItemMeta(sm);
             return item;
         } else {
-            if (DeluxeAuctions.getInstance().version >= 21) {
-                try {
-                    String json = new String(Base64.getDecoder().decode(texture));
-                    JsonObject textureJson = JsonParser.parseString(json).getAsJsonObject();
+            if (VersionHelper.isAtLeast(1, 18, 1)) {
+                ItemStack modern = ProfileSkull.setTexture(item, texture);
+                if (modern != null)
+                    return modern;
+            }
 
-                    String url = textureJson.getAsJsonObject("textures")
-                            .getAsJsonObject("SKIN")
-                            .get("url").getAsString();
+            return getOldSkull(item, texture);
+        }
+    }
 
-                    URL skinUrl = new URL(url);
-                    PlayerProfile profile = Bukkit.createPlayerProfile(UUID.randomUUID());
-                    profile.getTextures().setSkin(skinUrl);
-                    SkullMeta meta = (SkullMeta) item.getItemMeta();
-                    meta.setOwnerProfile(profile);
-                    item.setItemMeta(meta);
-                } catch (Exception e) {
-                    return getOldSkull(item, texture);
-                }
-            } else {
-                return getOldSkull(item, texture);
+    /** Bukkit PlayerProfile API (1.18.1+). Kept in its own class so legacy servers never load org.bukkit.profile. */
+    private static final class ProfileSkull {
+        private static boolean setOwner(SkullMeta meta, String name) {
+            try {
+                meta.setOwnerProfile(Bukkit.createPlayerProfile(name));
+                return true;
+            } catch (Throwable e) {
+                return false;
             }
         }
 
-        return item;
+        private static ItemStack setTexture(ItemStack item, String texture) {
+            try {
+                String json = new String(Base64.getDecoder().decode(texture));
+                JsonObject textureJson = JsonParser.parseString(json).getAsJsonObject();
+
+                String url = textureJson.getAsJsonObject("textures")
+                        .getAsJsonObject("SKIN")
+                        .get("url").getAsString();
+
+                PlayerProfile profile = Bukkit.createPlayerProfile(UUID.randomUUID(), "DeluxeAuctions");
+                profile.getTextures().setSkin(new URL(url));
+
+                SkullMeta meta = (SkullMeta) item.getItemMeta();
+                meta.setOwnerProfile(profile);
+                item.setItemMeta(meta);
+                return item;
+            } catch (Throwable e) {
+                return null;
+            }
+        }
     }
 }
